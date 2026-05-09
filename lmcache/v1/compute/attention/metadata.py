@@ -36,8 +36,12 @@ class LMCFlashAttnMetadata(LMCAttnMetadata):
         device = self.query_start_loc.device
         dtype = self.query_start_loc.dtype
         self.query_start_loc = torch.tensor([0, top_k_num], dtype=dtype, device=device)
+        # Store scattered original positions for the chunked-SDPA
+        # per-query causal masking path (see _position_aware_attention
+        # in flash_attn.py). We don't materialize the dense (T_p, N)
+        # bool mask — it OOM'd on long contexts.
         self.attn_mask_bool = None
-        self.original_q_positions = None
+        self.original_q_positions = top_indices.detach().clone()
 
 
 @dataclass

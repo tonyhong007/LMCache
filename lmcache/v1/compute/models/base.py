@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -113,26 +114,93 @@ class LMCBaseModel(nn.Module, ABC):
         ]
         last_layer_idx = len(layers) - 1
 
+        # Chunk per-token ops on long prefixes to bound peak memory.
+        # Phase A (input_layernorm + qkv_proj + _process_qkv) and Phase B
+        # (o_proj + post_attention_layernorm + MLP) are chunked. Blender
+        # + flash attention are not chunked — they need full-prefix Q/K/V
+        # for diff_k scoring / preselection. Defaults to vLLM's
+        # max_num_batched_tokens; SAGE_BLEND_CHUNK_SIZE overrides
+        # (0 disables).
+        env_chunk = os.environ.get("SAGE_BLEND_CHUNK_SIZE", "")
+        if env_chunk:
+            chunk_size = int(env_chunk)
+        else:
+            try:
+                from vllm.config import get_current_vllm_config
+                chunk_size = (
+                    get_current_vllm_config()
+                    .scheduler_config.max_num_batched_tokens
+                )
+            except Exception:
+                chunk_size = 32768
+
         for idx, layer in enumerate(layers):
-            # Self Attention
-            if residual is None:
-                residual = hidden_states
-                hidden_states = layer.input_layernorm(hidden_states)
+            num_tokens = hidden_states.shape[0]
+            qkv_split_sizes = [
+                layer.self_attn.q_size,
+                layer.self_attn.kv_size,
+                layer.self_attn.kv_size,
+            ]
+
+            # --- Phase A: layernorm + QKV projection (per-token, chunked) ---
+            if chunk_size <= 0 or num_tokens <= chunk_size:
+                if residual is None:
+                    residual = hidden_states
+                    hidden_states = layer.input_layernorm(hidden_states)
+                else:
+                    hidden_states, residual = layer.input_layernorm(
+                        hidden_states, residual,
+                    )
+
+                qkv, _ = layer.self_attn.qkv_proj(hidden_states)
+                q, k, v = qkv.split(qkv_split_sizes, dim=-1)
+                q, k, v = self._process_qkv(q, k, v, layer)
             else:
-                hidden_states, residual = layer.input_layernorm(hidden_states, residual)
+                # Pre-allocate one fused (N, q_size + 2*kv_size) buffer
+                # for Q/K/V and write each chunk's outputs directly into
+                # its slice. Q/K/V become views — no torch.cat, so we
+                # never pay the cat-time double allocation. residual is
+                # passed through at layer 0 (alias of hidden_states),
+                # otherwise written into a separate buffer.
+                residual_passthrough = residual is None
+                q_size = qkv_split_sizes[0]
+                kv_size = qkv_split_sizes[1]
+                qkv_full = torch.empty(
+                    (num_tokens, q_size + 2 * kv_size),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                q = qkv_full[:, :q_size]
+                k = qkv_full[:, q_size:q_size + kv_size]
+                v = qkv_full[:, q_size + kv_size:]
+                residual_out = (
+                    None if residual_passthrough
+                    else torch.empty_like(residual)
+                )
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    hs_c = hidden_states[start:end]
 
-            qkv, _ = layer.self_attn.qkv_proj(hidden_states)
-            q, k, v = qkv.split(
-                [
-                    layer.self_attn.q_size,
-                    layer.self_attn.kv_size,
-                    layer.self_attn.kv_size,
-                ],
-                dim=-1,
-            )
+                    if residual_passthrough:
+                        hs_c = layer.input_layernorm(hs_c)
+                    else:
+                        hs_c, res_c = layer.input_layernorm(
+                            hs_c, residual[start:end],
+                        )
+                        residual_out[start:end] = res_c
 
-            # Model-specific QKV processing
-            q, k, v = self._process_qkv(q, k, v, layer)
+                    qkv_c, _ = layer.self_attn.qkv_proj(hs_c)
+                    q_c, k_c, v_c = qkv_c.split(qkv_split_sizes, dim=-1)
+                    q_c, k_c, v_c = self._process_qkv(q_c, k_c, v_c, layer)
+                    q[start:end] = q_c
+                    k[start:end] = k_c
+                    v[start:end] = v_c
+
+                if residual_passthrough:
+                    residual = hidden_states
+                else:
+                    residual = residual_out
+                    del hidden_states
 
             q, k, v, residual, attn_output, attn_metadata = self.blender.process_qkv(
                 q, k, v, residual, idx, attn_output, attn_metadata
@@ -159,15 +227,60 @@ class LMCBaseModel(nn.Module, ABC):
                 yield
                 continue
 
-            hidden_states, _ = layer.self_attn.o_proj(attn_output)
+            # Free per-layer transients before recursing into the next
+            # layer's allocations. Python generators retain all locals
+            # across `yield`, so without these dels layer N's qkv_full
+            # / q / k / v stay alive while layer N+1 allocates its own,
+            # nearly doubling peak activation footprint at long context.
+            try:
+                del qkv_full
+            except (UnboundLocalError, NameError):
+                pass
+            del q, k, v
 
-            # Fully Connected
-            hidden_states, residual = layer.post_attention_layernorm(
-                hidden_states, residual
-            )
-            hidden_states = layer.mlp(hidden_states)
+            # --- Phase B: o_proj + post_attention_layernorm + MLP ---
+            num_tokens_post = attn_output.shape[0]
+            if chunk_size <= 0 or num_tokens_post <= chunk_size:
+                hidden_states, _ = layer.self_attn.o_proj(attn_output)
+                hidden_states, residual = layer.post_attention_layernorm(
+                    hidden_states, residual,
+                )
+                hidden_states = layer.mlp(hidden_states)
+            else:
+                # Pre-allocate hidden_states + residual outputs and write
+                # each chunk directly. Avoids the cat-time double
+                # allocation (chunk list still live + dest tensor) that
+                # OOM'd at long context.
+                hidden = residual.shape[-1]
+                hidden_states_out = torch.empty(
+                    (num_tokens_post, hidden),
+                    dtype=residual.dtype, device=residual.device,
+                )
+                residual_out = torch.empty_like(hidden_states_out)
+                for start in range(0, num_tokens_post, chunk_size):
+                    end = min(start + chunk_size, num_tokens_post)
+
+                    hs_c, _ = layer.self_attn.o_proj(attn_output[start:end])
+                    hs_c, res_c = layer.post_attention_layernorm(
+                        hs_c, residual[start:end],
+                    )
+                    hs_c = layer.mlp(hs_c)
+
+                    hidden_states_out[start:end] = hs_c
+                    residual_out[start:end] = res_c
+
+                hidden_states = hidden_states_out
+                residual = residual_out
+
             self._layerwise_out_hidden = hidden_states
             self._layerwise_out_residual = residual
+
+            # Drop attn_output before yielding — same reason as the dels
+            # above, the generator otherwise carries it into the next
+            # layer's allocation. Set to None (not del) so blender's
+            # `if attn_output is None: alloc` path triggers cleanly on
+            # the next layer instead of UnboundLocalError.
+            attn_output = None
 
             yield
 
