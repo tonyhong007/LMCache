@@ -63,6 +63,14 @@ def infer_model_from_vllm(vllm_model, blender, enable_sparse: bool = False):
 
 class VLLMModelTracker:
     _vllm_models: Dict[str, nn.Module] = {}
+    # SAGE multimodal: per-worker capture of chunks' inline encoder output.
+    # Each call to `_process_video_input` during a chunk's prefill produces a
+    # tuple of per-video embeddings; we append them here so the SAGE blender
+    # can reconstruct the parent's full mm_embeds at blend time WITHOUT
+    # paying a separate apply_model encoder round-trip from the driver. The
+    # bench resets `_captured_mm_embeds` per parent via apply_model before
+    # submitting that parent's chunks.
+    _captured_mm_embeds: list = []
 
     @classmethod
     def register_model(
@@ -71,15 +79,88 @@ class VLLMModelTracker:
         vllm_model: nn.Module,
     ):
         """
-        Register a vllm model by instance_id.
+        Register a vllm model by instance_id, and (for Qwen3-VL-style MM
+        models) install an instrument on `_process_video_input` to capture
+        each chunk's inline encoder output for the SAGE blender.
         """
         logger.info(f"Registering vllm model for {instance_id}")
         if instance_id not in cls._vllm_models:
             cls._vllm_models[instance_id] = vllm_model
+            cls._maybe_install_video_capture(vllm_model)
         else:
             logger.warning(
                 f"vllm model for {instance_id} already registered, doing nothing."
             )
+
+    @classmethod
+    def _maybe_install_video_capture(cls, vllm_model):
+        """Wrap `_process_video_input` to also append outputs into the
+        class-level `_captured_mm_embeds` list (used by the SAGE blender).
+
+        Set LMC_DISABLE_VIDEO_CAPTURE=1 to skip — needed for the OLD
+        sage path's `llm.encode_video()` apply_model call, where the
+        wrapped method on the model interferes with cloudpickle of the
+        closure shipped to workers (caused a hang at 250K context)."""
+        import os as _os
+        if _os.environ.get("LMC_DISABLE_VIDEO_CAPTURE", "0") == "1":
+            logger.info(
+                "[SAGE_CAPTURE] disabled via LMC_DISABLE_VIDEO_CAPTURE=1"
+            )
+            return
+        original = getattr(vllm_model, "_process_video_input", None)
+        if original is None or getattr(original, "_lmc_captured", False):
+            return
+
+        def wrapped(video_input, _orig=original, _cls=cls):
+            import torch as _t
+            _t0_alloc = _t.cuda.memory_allocated() / 1e9
+            result = _orig(video_input)
+            try:
+                # Per-video encoder outputs at 250K total tokens are ~8 GB
+                # of GPU memory per worker — move to CPU so the captured
+                # list doesn't pin GPU memory across all 32 chunks. The
+                # adapter calls `.cuda()` when blending.
+                if isinstance(result, tuple):
+                    for emb in result:
+                        _cls._captured_mm_embeds.append(
+                            emb.detach().cpu() if hasattr(emb, "detach") else emb
+                        )
+                elif hasattr(result, "shape"):
+                    _cls._captured_mm_embeds.append(result.detach().cpu())
+            except Exception as e:
+                logger.warning(
+                    f"[SAGE_CAPTURE] failed to capture video embeds: {e}"
+                )
+            _t1_alloc = _t.cuda.memory_allocated() / 1e9
+            _shape = (
+                tuple(result.shape) if hasattr(result, "shape")
+                else f"tuple_of_{len(result)}" if isinstance(result, tuple)
+                else "?"
+            )
+            logger.info(
+                f"[SAGE_CAPTURE_MEM] chunk encode: "
+                f"alloc {_t0_alloc:.2f} -> {_t1_alloc:.2f} GiB "
+                f"(captured {len(_cls._captured_mm_embeds)} so far, "
+                f"result shape={_shape})"
+            )
+            return result
+
+        wrapped._lmc_captured = True
+        vllm_model._process_video_input = wrapped
+        logger.info(
+            "[SAGE_CAPTURE] installed _process_video_input wrapper for inline "
+            "encoder capture"
+        )
+
+    @classmethod
+    def reset_captured_mm_embeds(cls):
+        """Bench helper called before a new parent's chunks fire so the
+        captured list is empty."""
+        cls._captured_mm_embeds = []
+
+    @classmethod
+    def get_captured_mm_embeds(cls) -> list:
+        return list(cls._captured_mm_embeds)
 
     @classmethod
     def get_model(

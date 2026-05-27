@@ -1079,6 +1079,12 @@ class LMCacheConnectorV1Impl:
                     getattr(request, "req_id", None)
                 )
             )
+        logger.info(
+            "[SAGE_MM_BLENDER] _stash_mm_for_blender called: req=%s "
+            "n_mm_features=%d",
+            getattr(request, "req_id", None),
+            len(mm_features) if mm_features else 0,
+        )
         if not mm_features:
             return False
         # Concat all video embeddings in position order. is_multimodal
@@ -1089,15 +1095,47 @@ class LMCacheConnectorV1Impl:
         emb_tensors = []
         N = int(blend_tokens.shape[0])
         is_mm = _torch.zeros(N, dtype=_torch.bool, device=blend_tokens.device)
-        for feat in feats:
+        model = self.blender.layerwise_model.vllm_model
+        # SAGE multimodal: prefer captured chunks' inline encoder output
+        # (no apply_model round-trip needed). The capture is populated
+        # during chunks' prefill by VLLMModelTracker's wrapped
+        # `_process_video_input`. We only fall back to per-feature
+        # video_embeds lookup if the capture is empty.
+        try:
+            from lmcache.v1.compute.models.utils import VLLMModelTracker
+            captured = VLLMModelTracker.get_captured_mm_embeds()
+        except Exception:
+            captured = []
+        # When deepstack is disabled at blend time (TTFT-only mode), the
+        # blender only needs the main visual channels — slice off the
+        # multiscale (deepstack) channels before the GPU move so we don't
+        # allocate 4× the memory at 250K-token scale (8 GB → 2 GB).
+        import os as _os
+        _skip_deep = _os.environ.get("LMC_BLENDER_SKIP_DEEPSTACK", "0") == "1"
+        _outer = getattr(model, "_lmcache_outer_mm_model", None)
+        _visual_dim = getattr(_outer, "visual_dim", None) if _outer else None
+        def _maybe_trim(emb):
+            if _skip_deep and emb is not None and emb.ndim == 2:
+                _vd = _visual_dim or (emb.shape[-1] // 4)
+                if emb.shape[-1] > _vd:
+                    return emb[:, :_vd].contiguous()
+            return emb
+        # Assemble on CPU (the captures are CPU tensors) and move only the
+        # final (N, visual_dim) tensor to GPU. Avoids the peak of 32
+        # per-video GPU tensors + cat output simultaneously living on GPU.
+        for i, feat in enumerate(feats):
             data = feat.data
-            if "video_embeds" in data:
-                emb_tensors.append(data["video_embeds"].data.cuda())
+            if i < len(captured):
+                emb_tensors.append(_maybe_trim(captured[i]))
+            elif "video_embeds" in data:
+                emb_tensors.append(_maybe_trim(data["video_embeds"].data))
             elif "image_embeds" in data:
-                emb_tensors.append(data["image_embeds"].data.cuda())
+                emb_tensors.append(_maybe_trim(data["image_embeds"].data))
             else:
-                # No precomputed embeds (would need to call encoder
-                # ourselves) — skip stash, blender uses default path.
+                # No precomputed embeds and nothing captured. Caller must
+                # pre-encode and broadcast corrected mm_features OR enable
+                # the inline-encoder capture path (VLLMModelTracker
+                # wrapper) before blender runs.
                 return False
             pos = feat.mm_position
             if pos.is_embed is not None:
@@ -1108,8 +1146,26 @@ class LMCacheConnectorV1Impl:
                     is_mm[pos.offset : end] |= local_mask[:seg_len]
         if not emb_tensors:
             return False
-        full_embeds = _torch.cat(emb_tensors, dim=0)
-        model = self.blender.layerwise_model.vllm_model
+        # Concatenate per-video embeds. Keep the result on CPU when
+        # SKIP_DEEPSTACK is set so base.py compute_layer can stream MM
+        # slices to GPU in batches (peak GPU drops from ~3.76 GiB to
+        # ~2.13 GiB at 250K-token scale). The accuracy path (full
+        # deepstack) still needs mm_embeds on GPU for the wrapper's
+        # multimodal_embeddings argument.
+        _mem_pre = _torch.cuda.memory_allocated() / 1e9
+        full_embeds_cpu = _torch.cat([e.cpu() if e.is_cuda else e for e in emb_tensors], dim=0)
+        _mem_post_cat = _torch.cuda.memory_allocated() / 1e9
+        if _skip_deep:
+            full_embeds = full_embeds_cpu  # CPU; base.py streams from here
+        else:
+            full_embeds = full_embeds_cpu.cuda(non_blocking=True)
+            del full_embeds_cpu
+        _mem_post_assign = _torch.cuda.memory_allocated() / 1e9
+        logger.info(
+            f"[SAGE_STASH_MEM] pre={_mem_pre:.2f} post_cat={_mem_post_cat:.2f} "
+            f"post_assign={_mem_post_assign:.2f} GiB skip_deep={_skip_deep} "
+            f"shape={tuple(full_embeds.shape)} dev={full_embeds.device}"
+        )
         model._lmcache_blender_mm_embeds = full_embeds
         model._lmcache_blender_is_mm = is_mm
         # M-RoPE positions: prefer the bench-side precomputed value
@@ -1158,6 +1214,16 @@ class LMCacheConnectorV1Impl:
         return True
 
     def _unstash_mm_for_blender(self) -> None:
+        # Also clear the per-worker captured mm_embeds list so the NEXT
+        # parent's chunks start with an empty capture. Otherwise the
+        # next parent's blender would prefer-read this parent's stale
+        # captured embeds (length matches by accident → silent wrong
+        # output for multi-sample runs like chunked_acc_bench).
+        try:
+            from lmcache.v1.compute.models.utils import VLLMModelTracker
+            VLLMModelTracker.reset_captured_mm_embeds()
+        except Exception:
+            pass
         model = self.blender.layerwise_model.vllm_model
         for attr in (
             "_lmcache_blender_mm_embeds",

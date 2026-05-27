@@ -94,12 +94,26 @@ class LMCBaseModel(nn.Module, ABC):
         """Process QKV tensors. Model-specific implementation."""
         pass
 
-    @torch.compile
     def compute_layer(
         self,
         input_ids: torch.Tensor,
     ):
+        # Chunk size for MLP in the blender recompute. OFF by default
+        # (matches original LMCache behavior — single full-N MLP call).
+        # Set LMC_BLEND_CHUNK_SIZE=<N> to chunk when N_tokens > N. This
+        # is only needed at very large N (≥~200K) where the MLP's
+        # [N, 2*intermediate] gate/up intermediate ~tens of GB OOMs.
+        # Typical opt-in: LMC_BLEND_CHUNK_SIZE=8192.
+        _blend_chunk_size = int(
+            os.environ.get("LMC_BLEND_CHUNK_SIZE", "0") or 0
+        )
+        _t0_alloc = torch.cuda.memory_allocated() / 1e9
         input_ids = input_ids.cuda()
+        _t1_alloc = torch.cuda.memory_allocated() / 1e9
+        logger.info(
+            f"[SAGE_BLEND_MEM] compute_layer entry: alloc {_t0_alloc:.2f}"
+            f" -> {_t1_alloc:.2f} GiB (input_ids.cuda), N={input_ids.shape[0]}"
+        )
         # Multimodal substitution side-channel: when SAGE blender is
         # rerunning the model on a multimodal prompt, the adapter sets
         # `_lmcache_blender_mm_embeds` and `_lmcache_blender_is_mm` on
@@ -110,24 +124,137 @@ class LMCBaseModel(nn.Module, ABC):
         mm_embeds = getattr(self.vllm_model, "_lmcache_blender_mm_embeds", None)
         is_mm = getattr(self.vllm_model, "_lmcache_blender_is_mm", None)
         outer = getattr(self.vllm_model, "_lmcache_outer_mm_model", None)
+        # Optional fast path: skip deepstack injection during the
+        # blender's recompute. Vision tokens still get their MAIN
+        # embedding via masked_scatter (so attention sees vision
+        # content at every recomputed position), but the multi-scale
+        # refinement that would normally be added at deeper layers is
+        # skipped. Cuts ~5-10s of blender wall clock at 250K by
+        # avoiding the (N, 3×hidden_dim) deepstack tensor allocation
+        # and per-layer injection hook. Mild accuracy hit on
+        # recomputed vision-token positions; turn ON only for TTFT
+        # measurements where the speedup matters more than the small
+        # quality delta.
+        _skip_deepstack = (
+            os.environ.get("LMC_BLENDER_SKIP_DEEPSTACK", "0") == "1"
+        )
         if (
             outer is not None
             and mm_embeds is not None
             and is_mm is not None
         ):
-            # Use the outer multimodal wrapper's embed_input_ids — this
-            # handles both vision-token substitution and deepstack
-            # feature injection (via _set_deepstack_input_embeds), which
-            # the inner LM's embed_input_ids cannot do.
-            mm_embeds_dev = mm_embeds.to(input_ids.device)
             is_mm_dev = is_mm.to(input_ids.device)
-            hidden_states = outer.embed_input_ids(
-                input_ids,
-                multimodal_embeddings=(mm_embeds_dev,),
-                is_multimodal=is_mm_dev,
-            )
+            if _skip_deepstack:
+                # Substitute MAIN embedding only (first `visual_dim`
+                # channels of the encoder output), skip the multi-scale
+                # deepstack tensor + per-layer hook.
+                # When mm_embeds is on CPU (adapter's memory-saving
+                # path), stream MM rows into base_embeds in batches so
+                # we never hold the full (N, visual_dim) tensor on GPU
+                # simultaneously with base_embeds. Peak drops ~1.6 GiB
+                # at 250K scale.
+                inner_lm = self.vllm_model
+                _visual_dim = getattr(outer, "visual_dim", None)
+                if _visual_dim is None:
+                    _visual_dim = mm_embeds.shape[-1] // 4
+                _mem_pre_be = torch.cuda.memory_allocated() / 1e9
+                _mem_free_pre = torch.cuda.mem_get_info()[0] / 1e9
+                logger.info(
+                    f"[SAGE_BLEND_MEM] pre embed_input_ids: alloc={_mem_pre_be:.2f}"
+                    f" free={_mem_free_pre:.2f} GiB, N={input_ids.shape[0]}"
+                )
+                # Chunked embed to keep TP all-reduce NCCL buffer small.
+                # At 246K context with TP=4, a single embed_input_ids
+                # call allocates output + NCCL temp ≈ 5+ GiB transient.
+                # Doing the embed in 32K-row batches keeps each NCCL
+                # reduce under ~0.5 GiB transient; ~100ms extra TTFT.
+                _embed_batch = int(
+                    os.environ.get("LMC_BLEND_EMBED_BATCH", "32768")
+                )
+                N = input_ids.shape[0]
+                if N <= _embed_batch:
+                    base_embeds = inner_lm.embed_input_ids(input_ids)
+                else:
+                    base_embeds = None
+                    for _s in range(0, N, _embed_batch):
+                        _e = min(_s + _embed_batch, N)
+                        _chunk = inner_lm.embed_input_ids(input_ids[_s:_e])
+                        if base_embeds is None:
+                            base_embeds = torch.empty(
+                                N, _chunk.shape[-1],
+                                device=_chunk.device, dtype=_chunk.dtype,
+                            )
+                        base_embeds[_s:_e].copy_(_chunk)
+                        del _chunk
+                if mm_embeds.is_cuda:
+                    # Adapter kept it on GPU; do the single-shot scatter
+                    # (older behavior). Slice off deepstack channels if
+                    # they survived the adapter's trim.
+                    if mm_embeds.shape[-1] == _visual_dim:
+                        main_embeds = mm_embeds
+                    else:
+                        main_embeds = mm_embeds[:, :_visual_dim].contiguous()
+                    base_embeds[is_mm_dev] = main_embeds.to(base_embeds.dtype)
+                else:
+                    # mm_embeds is CPU — stream to GPU in row batches
+                    # (32K rows ≈ 0.25 GiB transient per batch).
+                    mm_indices = is_mm_dev.nonzero(as_tuple=False).squeeze(-1)
+                    n_mm = int(mm_indices.shape[0])
+                    expected = mm_embeds.shape[0]
+                    if n_mm != expected:
+                        logger.warning(
+                            f"[SAGE_BLEND] mm count mismatch: is_mm.sum()={n_mm} "
+                            f"vs mm_embeds.shape[0]={expected}; clipping to min."
+                        )
+                    take = min(n_mm, expected)
+                    batch = int(os.environ.get(
+                        "LMC_BLENDER_MM_BATCH", "32768"
+                    ))
+                    for s in range(0, take, batch):
+                        e = min(s + batch, take)
+                        slc = mm_embeds[s:e]
+                        if slc.shape[-1] != _visual_dim:
+                            slc = slc[:, :_visual_dim]
+                        slc_dev = slc.to(
+                            input_ids.device, non_blocking=True,
+                        ).to(base_embeds.dtype)
+                        base_embeds[mm_indices[s:e]] = slc_dev
+                        del slc_dev
+                hidden_states = base_embeds
+            else:
+                # Full MM pipeline: substitute + deepstack injection.
+                # Needs mm_embeds on GPU for the wrapper's tuple arg.
+                mm_embeds_dev = mm_embeds.to(input_ids.device)
+                hidden_states = outer.embed_input_ids(
+                    input_ids,
+                    multimodal_embeddings=(mm_embeds_dev,),
+                    is_multimodal=is_mm_dev,
+                )
         else:
-            hidden_states = self.vllm_model.embed_input_ids(input_ids)
+            # Same chunked-embed treatment for the non-MM / outer=None
+            # path (sage_chunked without _lmcache_outer_mm_model set).
+            _embed_batch = int(
+                os.environ.get("LMC_BLEND_EMBED_BATCH", "32768")
+            )
+            N = input_ids.shape[0]
+            if N <= _embed_batch:
+                hidden_states = self.vllm_model.embed_input_ids(input_ids)
+            else:
+                hidden_states = None
+                for _s in range(0, N, _embed_batch):
+                    _e = min(_s + _embed_batch, N)
+                    _chunk = self.vllm_model.embed_input_ids(input_ids[_s:_e])
+                    if hidden_states is None:
+                        hidden_states = torch.empty(
+                            N, _chunk.shape[-1],
+                            device=_chunk.device, dtype=_chunk.dtype,
+                        )
+                    hidden_states[_s:_e].copy_(_chunk)
+                    del _chunk
+            logger.info(
+                f"[SAGE_BLEND_MEM] post chunked embed (no-mm path): "
+                f"alloc={torch.cuda.memory_allocated()/1e9:.2f} GiB"
+            )
         residual = None
 
         attn_output = None
@@ -204,13 +331,24 @@ class LMCBaseModel(nn.Module, ABC):
                 yield
                 continue
 
+            # o_proj + post_attn_LN unchunked (smaller transients,
+            # ~4 GB + free respectively). The big hog is MLP's gate/up
+            # intermediate: [N, 2*intermediate_size] ~18 GB at 246K
+            # which OOMs the 40 GB GPU. We chunk ONLY the MLP call,
+            # writing each chunk's output back into hidden_states IN
+            # PLACE — no extra full-N allocation (a 2 GB tensor at 246K
+            # which would itself OOM under tight budgets).
             hidden_states, _ = layer.self_attn.o_proj(attn_output)
-
-            # Fully Connected
             hidden_states, residual = layer.post_attention_layernorm(
                 hidden_states, residual
             )
-            hidden_states = layer.mlp(hidden_states)
+            N_tokens = int(hidden_states.shape[0])
+            if _blend_chunk_size > 0 and N_tokens > _blend_chunk_size:
+                for s in range(0, N_tokens, _blend_chunk_size):
+                    e = min(s + _blend_chunk_size, N_tokens)
+                    hidden_states[s:e] = layer.mlp(hidden_states[s:e])
+            else:
+                hidden_states = layer.mlp(hidden_states)
 
             if _dbg and idx in (0, last_layer_idx // 2, last_layer_idx):
                 n_dbg = hidden_states.shape[0]
