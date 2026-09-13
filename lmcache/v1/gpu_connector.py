@@ -559,6 +559,9 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
         self.cache_positions = True
 
         self.fused_rotary_emb = None
+        # Per-layer recovery ropes (hybrid-RoPE models e.g. Gemma 3);
+        # None for uniform-RoPE models -> legacy single-rope path.
+        self.fused_rotary_emb_per_layer = None
 
         assert use_gpu, "use_gpu must be true in VLLMBufferLayerwiseGPUConnector"
         assert "dtype" in kwargs, "dtype should be provided to create a GPU buffer."
@@ -587,6 +590,10 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
         
         # In-place RoPE object for GPU-direct path (no intermediate buffer needed!)
         self._paged_rope_inplace: Optional[PagedRopeInplace] = None
+        # Hybrid-RoPE (e.g. Gemma 3): list of {layers, is_neox, cos_sin_dev}
+        # groups; the fused multi-layer kernel runs once per group. None for
+        # uniform-RoPE models (legacy single-call path).
+        self._paged_rope_groups: Optional[list] = None
 
     @classmethod
     def from_metadata(
@@ -621,46 +628,77 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
             use_mla=metadata.use_mla,
         )
 
-    def _lazy_initialize_buffer(self, kv_caches):
+    def _lazy_initialize_buffer(self, kv_caches, required_tokens=None):
         """
-        Lazily initialize the GPU buffer allocator if it is not initialized yet.
-        Currently, we use the `kv_caches` (kv cache pointer) to determine
-        the gpu buffer size in gpu connector.
-        Also, the first request might be a bit slower due to buffer creation.
+        Lazily initialize (or grow) the GPU staging-buffer allocator.
+
+        The arena must hold the largest single blend buffer carved from it. By
+        default it is sized to the per-layer KV-pool capacity (num_blocks *
+        block_size). Under PCP the KV pool is sharded by token position across
+        ranks, so the per-rank pool capacity is SMALLER than the full gathered
+        blend sequence; the caller passes `required_tokens` (the actual number
+        of tokens it will stage) so we grow the arena to fit it. The arena
+        lives outside the vLLM KV reservation and a single blend never exceeds
+        max_model_len, so growing it is lossless and TTFT-neutral. Grows on
+        demand if a later request needs more.
         """
-        if self.use_gpu and self.gpu_buffer_allocator is None:
-            logger.info("Lazily initializing GPU buffer.")
-            # NOTE (Jiayi): We use the first layer to determine the gpu buffer size.
-            # NOTE (Jiayi): Using the exact number of tokens in the first layer
-            # is okay since fragmentation shouldn't exist in the `gpu_buffer_allocator`
-            # in layerwise mode.
+        if not self.use_gpu:
+            return
 
-            # flash attention: [num_layers, 2, num_blocks, block_size,
-            # num_heads, head_size]
-            # flash infer: [num_layers, num_blocks, 2, block_size, num_heads, head_size]
-            assert kv_caches[0].shape[0] == 2 or kv_caches[0].shape[1] == 2, (
-                "The kv_caches should have shape [num_layers, 2, num_blocks, "
-                "block_size, num_heads, head_size] or "
-                "[num_layers, num_blocks, 2, block_size, num_heads, head_size]"
+        # flash attention: [num_layers, 2, num_blocks, block_size,
+        # num_heads, head_size]
+        # flash infer: [num_layers, num_blocks, 2, block_size, num_heads, head_size]
+        assert kv_caches[0].shape[0] == 2 or kv_caches[0].shape[1] == 2, (
+            "The kv_caches should have shape [num_layers, 2, num_blocks, "
+            "block_size, num_heads, head_size] or "
+            "[num_layers, num_blocks, 2, block_size, num_heads, head_size]"
+        )
+
+        self.vllm_two_major = kv_caches[0].shape[0] == 2
+        if self.vllm_two_major:
+            k_cache_shape_per_layer = kv_caches[0][0].shape
+        else:
+            k_cache_shape_per_layer = kv_caches[0][:, 0].shape
+        pool_tokens = int(k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1])
+        per_token_numel = int(k_cache_shape_per_layer[2] * k_cache_shape_per_layer[3])
+
+        # Arena must cover the full blend request; never shrink below the pool.
+        buf_tokens = pool_tokens
+        if required_tokens is not None and int(required_tokens) > buf_tokens:
+            buf_tokens = int(required_tokens)
+
+        # Reuse the existing arena if it is already large enough.
+        if (
+            self.gpu_buffer_allocator is not None
+            and getattr(self, "_buffer_arena_tokens", 0) >= buf_tokens
+        ):
+            return
+
+        num_elements = buf_tokens * per_token_numel * 2
+        gpu_buffer_size = num_elements * self.element_size
+        import os as _os_dbg
+        if _os_dbg.environ.get("SAGE_BUF_DBG", "0") == "1":
+            _free, _total = torch.cuda.mem_get_info(self.device)
+            logger.warning(
+                f"[SAGE_BUF_DBG] arena (re)create buf_tokens={buf_tokens} "
+                f"pool_tokens={pool_tokens} required={required_tokens} "
+                f"per_token_numel={per_token_numel} "
+                f"arena_bytes={gpu_buffer_size} ({gpu_buffer_size / 1e9:.3f}GB) "
+                f"free={_free / 1e9:.3f}GB total={_total / 1e9:.3f}GB"
             )
+        logger.info(
+            f"Lazily initializing GPU buffer (tokens={buf_tokens}, "
+            f"pool={pool_tokens}, required={required_tokens})."
+        )
+        # Release any existing (too-small) arena before allocating the new one.
+        self.gpu_buffer_allocator = None
+        self.gpu_buffer_allocator = GPUMemoryAllocator(
+            gpu_buffer_size, device=self.device
+        )
+        self._buffer_arena_tokens = buf_tokens
 
-            self.vllm_two_major = kv_caches[0].shape[0] == 2
-
-            if self.vllm_two_major:
-                k_cache_shape_per_layer = kv_caches[0][0].shape
-            else:
-                k_cache_shape_per_layer = kv_caches[0][:, 0].shape
-            max_tokens = k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1]
-
-            logger.info(f"Lazily initializing GPU buffer (max tokens={max_tokens}).")
-            num_elements = k_cache_shape_per_layer.numel() * 2
-            gpu_buffer_size = num_elements * self.element_size
-            self.gpu_buffer_allocator = GPUMemoryAllocator(
-                gpu_buffer_size, device=self.device
-            )
-            
-            # Pre-warm PagedRopeInplace to avoid lazy init overhead on first request
-            self._prewarm_paged_rope_inplace(self.device)
+        # Pre-warm PagedRopeInplace to avoid lazy init overhead on first request
+        self._prewarm_paged_rope_inplace(self.device)
     
     def _prewarm_paged_rope_inplace(self, device):
         """Pre-warm PagedRopeInplace and transfer cos_sin_cache to GPU.
@@ -669,15 +707,41 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
         1. LMCBlenderBuilder.get() lazy initialization
         2. cos_sin_cache.to(device) CPU→GPU transfer (~10MB)
         """
-        if self._paged_rope_inplace is not None:
+        if (self._paged_rope_inplace is not None
+                or self._paged_rope_groups is not None):
             return  # Already initialized
             
         try:
             lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
-            if lmc_model.fused_rotary_emb is not None:
+            per_layer = getattr(lmc_model, "fused_rotary_emb_per_layer", None)
+            if per_layer is not None:
+                # Hybrid-RoPE: group layers sharing a FusedRope; correction
+                # launches the fused kernel once per group with that group's
+                # cos_sin_cache and layer subset.
+                groups: dict = {}
+                for idx, fr in enumerate(per_layer):
+                    g = groups.setdefault(id(fr), {"rope": fr, "layers": []})
+                    g["layers"].append(idx)
+                self._paged_rope_groups = [
+                    {
+                        "layers": g["layers"],
+                        "is_neox": g["rope"].is_neox_style,
+                        "cos_sin_dev": g["rope"].cos_sin_cache.to(device),
+                    }
+                    for g in groups.values()
+                ]
+                logger.info(
+                    "[GPU_DIRECT] Hybrid-RoPE paged correction: %d groups "
+                    "(%s layers each)",
+                    len(self._paged_rope_groups),
+                    "/".join(str(len(g["layers"]))
+                             for g in self._paged_rope_groups),
+                )
+            elif lmc_model.fused_rotary_emb is not None:
                 self._paged_rope_inplace = PagedRopeInplace(
                     lmc_model.fused_rotary_emb.rope,
                     lmc_model.fused_rotary_emb.is_neox_style,
+                    recovery_cache=lmc_model.fused_rotary_emb.cos_sin_cache,
                 )
                 # Pre-transfer cos_sin_cache to GPU
                 cos_sin_cache = self._paged_rope_inplace.cos_sin_cache
@@ -691,6 +755,7 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
         chunk_boundaries: list[int],
         num_tokens: int,
         kvcaches: Optional[list] = None,
+        global_positions: Optional[torch.Tensor] = None,
     ) -> None:
         """Apply in-place RoPE correction on paged KV cache across all layers.
 
@@ -716,9 +781,11 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
 
         device = self.kvcaches[0].device
 
-        if self._paged_rope_inplace is None:
+        if (self._paged_rope_inplace is None
+                and self._paged_rope_groups is None):
             self._prewarm_paged_rope_inplace(device)
-        assert self._paged_rope_inplace is not None, (
+        assert (self._paged_rope_inplace is not None
+                or self._paged_rope_groups is not None), (
             "PagedRopeInplace must be initialized for RoPE correction"
         )
 
@@ -727,26 +794,56 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
         # Third Party
         import numpy as np
         boundaries = list(chunk_boundaries)
-        if boundaries[-1] != num_tokens:
-            boundaries.append(num_tokens)
-        positions_np = np.arange(num_tokens, dtype=np.int64)
+        # Absolute (global) position of each token being corrected. Normally
+        # this is arange(num_tokens) — token i is at global position i. Under
+        # PCP, this rank only owns ~N/P tokens at strided global positions
+        # (R, R+P, ...), so the caller passes those explicit positions; the
+        # last boundary is the FULL parent length, not num_tokens.
+        if global_positions is not None:
+            positions_np = global_positions.detach().cpu().numpy().astype(np.int64)
+        else:
+            positions_np = np.arange(num_tokens, dtype=np.int64)
+            if boundaries[-1] != num_tokens:
+                boundaries.append(num_tokens)
         chunk_id_np = np.searchsorted(boundaries[1:], positions_np, side="right")
         boundary_arr = np.array(boundaries, dtype=np.int64)
         old_pos_np = positions_np - boundary_arr[chunk_id_np]
         old_positions = torch.from_numpy(old_pos_np).to(device=device)
-        new_positions = torch.arange(num_tokens, device=device, dtype=torch.int64)
+        new_positions = torch.from_numpy(positions_np).to(device=device)
 
         slot_mapping_gpu = slot_mapping[:num_tokens].to(
             device=device, dtype=torch.int64
         )
 
+        _head_size = int(self.kvcaches[0].shape[-1])
+        if self._paged_rope_groups is not None:
+            # Hybrid-RoPE: one fused-kernel launch per rope group, each with
+            # its own cos_sin_cache and layer subset (the kernel iterates
+            # whatever pointer list it is given).
+            for _grp in self._paged_rope_groups:
+                _grp_ptrs = torch.tensor(
+                    [self.kvcaches[i].data_ptr() for i in _grp["layers"]],
+                    dtype=torch.int64,
+                    device=device,
+                )
+                lmc_ops.rotary_embedding_paged_fused_multi_layer(
+                    old_positions,
+                    new_positions,
+                    slot_mapping_gpu,
+                    _grp_ptrs,
+                    self.kvcaches[0],
+                    _grp["cos_sin_dev"],
+                    _head_size,
+                    _grp["is_neox"],
+                    self.vllm_two_major,
+                )
+            return
         # Build per-layer cache pointers and call fused kernel.
         key_cache_ptrs = torch.tensor(
             [self.kvcaches[i].data_ptr() for i in range(self.num_layers)],
             dtype=torch.int64,
             device=device,
         )
-        _head_size = int(self.kvcaches[0].shape[-1])
         lmc_ops.rotary_embedding_paged_fused_multi_layer(
             old_positions,
             new_positions,
@@ -810,12 +907,32 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
             # TODO(Jiayi): Make this more elegant
             self.lmc_model = LMCBlenderBuilder.get(ENGINE_NAME).layerwise_model
             self.fused_rotary_emb = self.lmc_model.fused_rotary_emb
+            self.fused_rotary_emb_per_layer = getattr(
+                self.lmc_model, "fused_rotary_emb_per_layer", None,
+            )
 
         slot_mapping: torch.Tensor = kwargs["slot_mapping"]
 
-        self._lazy_initialize_buffer(self.kvcaches)
-
         num_all_tokens = ends[-1] - starts[0]
+        # Under PCP the KV pool is sharded by position, so the per-rank pool is
+        # smaller than the full gathered blend sequence. The blend stages the
+        # full-N reassembly buffer AND, per layer, an extra local-shard gather
+        # buffer (~N/P tokens) from the same arena, so reserve room for both.
+        # (No-op under TP, where the pool already covers the full sequence.)
+        _req_tokens = int(num_all_tokens)
+        try:
+            import os as _os_pcp
+            if _os_pcp.environ.get("SAGE_PCP_BLEND", "1") == "1":
+                from vllm.distributed.parallel_state import get_pcp_group
+                _pg = get_pcp_group()
+                if _pg is not None and _pg.world_size > 1:
+                    _req_tokens = int(num_all_tokens) + (
+                        int(num_all_tokens) // _pg.world_size + 1
+                    )
+        except Exception:
+            _req_tokens = int(num_all_tokens)
+        self._lazy_initialize_buffer(self.kvcaches, required_tokens=_req_tokens)
+
         slot_mapping_full = slot_mapping[starts[0] : ends[-1]]
 
         # compute gap positions
@@ -890,7 +1007,10 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
 
                 if self.cache_positions:
                     assert compute_gpu_buffer_obj.tensor is not None
-                    compute_gpu_buffer_obj.tensor[0] = self.fused_rotary_emb(
+                    _rope = self.fused_rotary_emb
+                    if self.fused_rotary_emb_per_layer is not None:
+                        _rope = self.fused_rotary_emb_per_layer[layer_id - 1]
+                    compute_gpu_buffer_obj.tensor[0] = _rope(
                         old_positions_full,
                         new_positions_full,
                         compute_gpu_buffer_obj.tensor[0],
@@ -1127,14 +1247,42 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
             max_layers_to_process, self.num_layers - start_layer
         )
 
-        self._lazy_initialize_buffer(self.kvcaches)
-
         num_all_tokens = ends[-1] - starts[0]
+        # Under PCP the KV pool is sharded by position, so the per-rank pool is
+        # smaller than the full gathered blend sequence. The blend stages the
+        # full-N reassembly buffer AND, per layer, an extra local-shard gather
+        # buffer (~N/P tokens) from the same arena, so reserve room for both.
+        # (No-op under TP, where the pool already covers the full sequence.)
+        _req_tokens = int(num_all_tokens)
+        try:
+            import os as _os_pcp
+            if _os_pcp.environ.get("SAGE_PCP_BLEND", "1") == "1":
+                from vllm.distributed.parallel_state import get_pcp_group
+                _pg = get_pcp_group()
+                if _pg is not None and _pg.world_size > 1:
+                    _shard_slack = int(num_all_tokens) // _pg.world_size + 1
+                    _req_tokens = int(num_all_tokens) + _shard_slack
+        except Exception:
+            _req_tokens = int(num_all_tokens)
+        self._lazy_initialize_buffer(self.kvcaches, required_tokens=_req_tokens)
+
         slot_mapping_full = slot_mapping[starts[0] : ends[-1]]
 
         # Allocate single-layer buffer
         buffer_shape = self.get_shape(num_all_tokens)
         assert self.gpu_buffer_allocator is not None
+        import os as _os_dbg2
+        if _os_dbg2.environ.get("SAGE_BUF_DBG", "0") == "1":
+            _free, _total = torch.cuda.mem_get_info(self.device)
+            _arena = getattr(self.gpu_buffer_allocator, "tensor", None)
+            _arena_bytes = int(_arena.numel()) if _arena is not None else -1
+            _req_bytes = 2 * int(num_all_tokens) * int(self.hidden_dim_size) * int(self.element_size)
+            logger.warning(
+                f"[SAGE_BUF_DBG] request num_all_tokens={int(num_all_tokens)} "
+                f"req_bytes={_req_bytes} ({_req_bytes / 1e9:.3f}GB) "
+                f"arena_bytes={_arena_bytes} ({_arena_bytes / 1e9:.3f}GB) "
+                f"fits={_req_bytes <= _arena_bytes} free={_free / 1e9:.3f}GB"
+            )
         gpu_buffer_obj = self.gpu_buffer_allocator.allocate(
             buffer_shape, self.dtype, MemoryFormat.KV_2TD
         )
@@ -1152,47 +1300,140 @@ class VLLMBufferLayerwiseGPUConnector(GPUConnectorInterface):
             write_back_indices = selected_token_indices.to(
                 device=original_slot_mapping.device, dtype=torch.long
             )
+
+        # ── PCP (prefill context parallel) gather/scatter ──
+        # Under PCP, the parent KV is stored INTERLEAVED 1/P per rank:
+        # global position p lives on rank (p % P) (cp_kv_cache_interleave=1).
+        # The blend needs the FULL N-token KV contiguously in global order,
+        # so on READ we gather every rank's owned shard and round-robin
+        # reassemble it; on WRITE-BACK each rank scatters only the positions
+        # it owns. local_slot_mapping addresses this rank's owned positions
+        # (the first L_R entries of slot_mapping, which are in global-owned
+        # order: block-major, and each block's owned tokens are ascending).
+        import os as _os
+        _pcp_P, _pcp_R, _pcp_group = 1, 0, None
+        if _os.environ.get("SAGE_PCP_BLEND", "1") == "1":
+            try:
+                from vllm.distributed.parallel_state import get_pcp_group
+                _g = get_pcp_group()
+                if _g is not None and _g.world_size > 1:
+                    _pcp_P = _g.world_size
+                    _pcp_R = _g.rank_in_group
+                    _pcp_group = _g
+            except Exception:
+                _pcp_P, _pcp_R, _pcp_group = 1, 0, None
+        _pcp_sizes = None
+        _pcp_local_sm = None
+        if _pcp_P > 1:
+            _N = int(num_all_tokens)
+            _pcp_sizes = [
+                _N // _pcp_P + (1 if r < (_N % _pcp_P) else 0)
+                for r in range(_pcp_P)
+            ]
+            _L_R = _pcp_sizes[_pcp_R]
+            _pcp_local_sm = slot_mapping_full[:_L_R].contiguous()
+
         end_layer = start_layer + max_layers_to_process
         for layer_id in range(start_layer, end_layer):
             # Read from paged memory into buffer (from RECOMPUTED slots).
-            lmc_ops.single_layer_kv_transfer(
-                gpu_buffer_obj.tensor,
-                self.kvcaches[layer_id],
-                slot_mapping_full,
-                True,   # from_paged = True
-                False,
-                self.vllm_two_major,
-                self.use_mla,
-            )
+            if _pcp_P > 1:
+                _local_obj = self.gpu_buffer_allocator.allocate(
+                    self.get_shape(_pcp_sizes[_pcp_R]),
+                    self.dtype, MemoryFormat.KV_2TD,
+                )
+                lmc_ops.single_layer_kv_transfer(
+                    _local_obj.tensor,
+                    self.kvcaches[layer_id],
+                    _pcp_local_sm,
+                    True,   # from_paged = True (read this rank's owned shard)
+                    False,
+                    self.vllm_two_major,
+                    self.use_mla,
+                )
+                # all_gatherv only supports dim-0 concat, so move the token
+                # dim to dim 0 first: [2, L_R, H] -> [L_R, 2, H].
+                _local_t = _local_obj.tensor.transpose(0, 1).contiguous()
+                if _os.environ.get("SAGE_PCP_TIMING", "0") == "1":
+                    _ev0 = torch.cuda.Event(enable_timing=True)
+                    _ev1 = torch.cuda.Event(enable_timing=True)
+                    _ev0.record()
+                    _gathered = _pcp_group.all_gatherv(
+                        _local_t, dim=0, sizes=_pcp_sizes,
+                    )
+                    _ev1.record()
+                    _ev1.synchronize()
+                    logger.warning(
+                        "[PCP_GATHER_MS] tag=blend layer=%d ms=%.3f",
+                        layer_id, _ev0.elapsed_time(_ev1),
+                    )
+                else:
+                    _gathered = _pcp_group.all_gatherv(
+                        _local_t, dim=0, sizes=_pcp_sizes,
+                    )  # [N, 2, H], rank-major concat
+                _local_obj.ref_count_down()
+                # Round-robin reassemble into global order [0, N): rank r owns
+                # positions r, r+P, ... Transpose each shard back to [2, L, H].
+                _off = 0
+                for r in range(_pcp_P):
+                    gpu_buffer_obj.tensor[:, r::_pcp_P] = _gathered[
+                        _off:_off + _pcp_sizes[r]
+                    ].transpose(0, 1)
+                    _off += _pcp_sizes[r]
+                del _gathered, _local_t
+            else:
+                lmc_ops.single_layer_kv_transfer(
+                    gpu_buffer_obj.tensor,
+                    self.kvcaches[layer_id],
+                    slot_mapping_full,
+                    True,   # from_paged = True
+                    False,
+                    self.vllm_two_major,
+                    self.use_mla,
+                )
             self.buffer_mapping[layer_id] = gpu_buffer_obj
 
             yield  # Blender modifies gpu_buffer_obj.tensor
 
             # Write blended result back to paged cache.
             if not read_only:
-                write_tensor = gpu_buffer_obj.tensor
-                write_slot_mapping = original_slot_mapping
-                if write_back_indices is not None:
-                    # Only write selected token slots for incremental Stage-II.
-                    write_tensor = torch.index_select(
-                        gpu_buffer_obj.tensor,
-                        dim=1,
-                        index=write_back_indices,
+                if _pcp_P > 1:
+                    # Scatter: this rank writes only the positions it owns.
+                    _owned = gpu_buffer_obj.tensor[
+                        :, _pcp_R::_pcp_P
+                    ].contiguous()
+                    lmc_ops.single_layer_kv_transfer(
+                        _owned,
+                        self.kvcaches[layer_id],
+                        _pcp_local_sm,
+                        False,  # from_paged = False (write to paged memory)
+                        False,
+                        self.vllm_two_major,
+                        self.use_mla,
                     )
-                    write_slot_mapping = torch.index_select(
-                        original_slot_mapping,
-                        dim=0,
-                        index=write_back_indices,
+                else:
+                    write_tensor = gpu_buffer_obj.tensor
+                    write_slot_mapping = original_slot_mapping
+                    if write_back_indices is not None:
+                        # Only write selected token slots for incremental Stage-II.
+                        write_tensor = torch.index_select(
+                            gpu_buffer_obj.tensor,
+                            dim=1,
+                            index=write_back_indices,
+                        )
+                        write_slot_mapping = torch.index_select(
+                            original_slot_mapping,
+                            dim=0,
+                            index=write_back_indices,
+                        )
+                    lmc_ops.single_layer_kv_transfer(
+                        write_tensor,
+                        self.kvcaches[layer_id],
+                        write_slot_mapping,
+                        False,  # from_paged = False (write to paged memory)
+                        False,
+                        self.vllm_two_major,
+                        self.use_mla,
                     )
-                lmc_ops.single_layer_kv_transfer(
-                    write_tensor,
-                    self.kvcaches[layer_id],
-                    write_slot_mapping,
-                    False,  # from_paged = False (write to paged memory)
-                    False,
-                    self.vllm_two_major,
-                    self.use_mla,
-                )
 
             del self.buffer_mapping[layer_id]
 

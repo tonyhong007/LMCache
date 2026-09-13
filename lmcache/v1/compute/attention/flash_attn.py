@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+import os
 from typing import TYPE_CHECKING
 
 # Third Party
@@ -48,7 +49,7 @@ class LMCFlashAttnBackend(AttentionInterface):
     ) -> torch.Tensor:
         assert isinstance(attn_metadata, LMCFlashAttnMetadata)
 
-        if attn_metadata.attn_mask_bool is not None:
+        if attn_metadata.original_q_positions is not None:
             return self._position_aware_attention(
                 query, key, value, output, attn_metadata,
             )
@@ -105,34 +106,63 @@ class LMCFlashAttnBackend(AttentionInterface):
         output: torch.Tensor,
         m: LMCFlashAttnMetadata,
     ) -> torch.Tensor:
-        """Scattered-slice causal attention via SDPA + cached mask.
+        """Scattered-slice causal attention via chunked SDPA.
 
-        query: [Tp, H_q, D], key/value: [N, H_kv, D]. The bool mask
-        lives on metadata (built once at check_layer) so every layer
-        reuses it. K/V are repeat_interleaved up to H_q because
-        enable_gqa=True forces SDPA to the math backend.
+        query: [T_p, H_q, D] at scattered original positions
+        m.original_q_positions; key/value: [N, H_kv, D] of full prefix.
+        Each query attends causally to keys 0..top_indices[i]. We chunk
+        Q so the per-call attention scores tensor stays at
+        chunk × N rather than T_p × N — the latter was 22.6K × 113K ≈
+        2.5 GB at long context and OOM'd. Per-chunk peak: chunk × N
+        bool mask + SDPA's internal scores. Tune via
+        SAGE_BLEND_SDPA_CHUNK env (default 1024).
+
+        Uses enable_gqa=True so SDPA's math backend keeps K/V at H_kv
+        heads (avoids the 4× repeat_interleave broadcast).
         """
         import torch.nn.functional as F
         H_q = query.shape[1]
         H_kv = key.shape[1]
-        group = H_q // H_kv
-        # [Tp, H_q, D] -> [1, H_q, Tp, D]
-        q_sdpa = query.transpose(0, 1).unsqueeze(0)
-        # [N, H_kv, D] -> [1, H_kv, N, D]
-        k_sdpa = key.transpose(0, 1).unsqueeze(0)
-        v_sdpa = value.transpose(0, 1).unsqueeze(0)
-        if group > 1:
-            k_sdpa = k_sdpa.repeat_interleave(group, dim=1)
-            v_sdpa = v_sdpa.repeat_interleave(group, dim=1)
-        attn_out = F.scaled_dot_product_attention(
-            q_sdpa, k_sdpa, v_sdpa,
-            attn_mask=m.attn_mask_bool,
-            is_causal=False,
-            scale=self.vllm_attn_impl.scale,
+        T_p, _, D = query.shape
+        N = key.shape[0]
+        device = query.device
+        scale = self.vllm_attn_impl.scale
+
+        # SDPA layout: [B=1, H, S, D]. K/V shared across all chunks;
+        # only Q gets sliced.
+        k_sdpa = key.transpose(0, 1).unsqueeze(0)    # [1, H_kv, N, D]
+        v_sdpa = value.transpose(0, 1).unsqueeze(0)  # [1, H_kv, N, D]
+
+        top_indices = m.original_q_positions.to(
+            device=device, dtype=torch.long,
         )
-        # Back to [Tp, H_q, D]
-        attn_out = attn_out.squeeze(0).transpose(0, 1).to(query.dtype)
-        output.copy_(attn_out)
+        key_idx = torch.arange(N, device=device)
+
+        chunk_size = int(os.environ.get("SAGE_BLEND_SDPA_CHUNK", "1024"))
+        if chunk_size <= 0 or chunk_size > T_p:
+            chunk_size = T_p
+
+        for s in range(0, T_p, chunk_size):
+            e = min(s + chunk_size, T_p)
+            q_chunk = (
+                query[s:e].transpose(0, 1).unsqueeze(0)
+            )  # [1, H_q, c, D]
+            chunk_mask = (
+                key_idx.unsqueeze(0) <= top_indices[s:e].unsqueeze(1)
+            ).unsqueeze(0).unsqueeze(0)  # [1, 1, c, N]
+            attn_out_c = F.scaled_dot_product_attention(
+                q_chunk, k_sdpa, v_sdpa,
+                attn_mask=chunk_mask,
+                is_causal=False,
+                scale=scale,
+                enable_gqa=(H_q != H_kv),
+            )
+            # [1, H_q, c, D] -> [c, H_q, D]
+            attn_out_c = attn_out_c.squeeze(0).transpose(0, 1).to(query.dtype)
+            output[s:e].copy_(attn_out_c)
+            # Drop chunk transients before the next iteration.
+            del q_chunk, chunk_mask, attn_out_c
+
         return output
 
     def _schedule(

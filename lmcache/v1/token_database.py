@@ -477,9 +477,13 @@ class SegmentTokenDatabase(TokenDatabase):
                 num_falses = mask.numel() - mask.long().sum().item()
             else:
                 num_falses = 0
-            assert num_falses < len(tokens), (
-                "The number of Falses in the mask shouldn't "
-                "be less than the length of tokens."
+            # num_falses == len(tokens) is the COLD case: every token is new
+            # (mask all-False, nothing cached yet). That's valid — the loop
+            # below simply yields no cached chunks (full prefill, then store).
+            # Only a mask LONGER than the tokens (num_falses > len) is a real bug.
+            assert num_falses <= len(tokens), (
+                "The number of Falses in the mask must not exceed "
+                "the length of tokens."
             )
 
             token_chunks = self._fast_split_by_subtensor(tokens)

@@ -62,9 +62,16 @@ _DEPRECATED_CONFIGS = {
 _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
     # Basic configurations
     "chunk_size": {"type": int, "default": 256, "env_converter": int},
+    # DEFAULT OFF: SAGE keeps the KV cache GPU-resident (native GPU prefix cache +
+    # SAGE_PREFIX_PIN). The CPU offload (save/load) pipeline, when on, gets saturated
+    # by background KV-save traffic and stalls high-priority primary prefills
+    # (WAITING_FOR_REMOTE_KVS) -> lookahead spill. Blending, GPU-to-GPU copy, and
+    # parallel prefill all run through the GPU connector and do NOT need this.
+    # Re-enable per-run with env LMCACHE_LOCAL_CPU=True (or SAGE_LMCACHE_CPU_OFFLOAD=1
+    # in launch_server.sh).
     "local_cpu": {
         "type": bool,
-        "default": True,
+        "default": False,
         "env_converter": _to_bool,
     },
     "max_local_cpu_size": {"type": float, "default": 5.0, "env_converter": float},

@@ -102,6 +102,80 @@ class LMCBlender:
             return torch.empty(0, dtype=torch.long, device=device)
         return candidate_indices
 
+    def _pcp_shard_owned(self, indices: torch.Tensor) -> torch.Tensor:
+        """Stage-2 PCP recompute sharding: keep only the selected token
+        indices this PCP rank OWNS (global position p stored on rank p%P,
+        cp_kv_cache_interleave=1). Each rank recomputes ~M/P of the selected
+        tokens over the full (gathered) KV; the blend's write-back scatter
+        only writes owned positions, so the union across ranks covers all M.
+        Returns indices unchanged when not under PCP or when disabled.
+
+        NOTE: this naive query-sharding is an APPROXIMATION — each rank writes
+        only its owned selected tokens' recomputed K back into old_k before the
+        recompute attention, so non-owned selected positions keep CACHED K in
+        the keys. This changes the blend (breaks ratio=1.0 exactness). Default
+        OFF; the faithful sharded version needs a per-layer attn_output/K-V
+        gather. Opt in with SAGE_PCP_SHARD_RECOMPUTE=1.
+        """
+        if os.environ.get("SAGE_PCP_SHARD_RECOMPUTE", "0") != "1":
+            return indices
+        try:
+            from vllm.distributed.parallel_state import get_pcp_group
+            _g = get_pcp_group()
+            if _g is None or _g.world_size <= 1:
+                return indices
+            P = _g.world_size
+            R = _g.rank_in_group
+        except Exception:
+            return indices
+        return indices[(indices % P) == R]
+
+    def _pcp_fulln_owned(self, n: int, device) -> Optional[torch.Tensor]:
+        """Token indices this PCP rank owns out of [0, n) for the FULL-N
+        (pre-selection) blend layers, under interleaved 1/P storage (global
+        position p on rank p % P). Used to shard the full-N recompute
+        attention by owned query: each rank attends only its ~n/P queries
+        over the full (gathered) K/V, then the per-layer outputs are
+        all-gathered back to global order — exact, just distributed.
+
+        Returns None when not under PCP or when the faithful full-N shard is
+        disabled, so the non-PCP / TP / single-GPU path is byte-identical.
+        Gate: SAGE_PCP_SHARD_FULLN (default "1") AND pcp world_size > 1.
+        """
+        if os.environ.get("SAGE_PCP_SHARD_FULLN", "1") != "1":
+            return None
+        try:
+            from vllm.distributed.parallel_state import get_pcp_group
+            _g = get_pcp_group()
+            if _g is None or _g.world_size <= 1:
+                return None
+            P = _g.world_size
+            R = _g.rank_in_group
+        except Exception:
+            return None
+        return torch.arange(R, n, P, device=device, dtype=torch.long)
+
+    def _ensure_positions(self, device, full_n: int) -> None:
+        """Lazily populate self.metadata.positions (the model's M-RoPE 3D
+        positions stashed by the adapter, else a 1D arange of length full_n).
+        Mirrors the setup inside process_qkv so the PCP pre-check range path
+        can apply rotary before process_qkv is first called for the request."""
+        if self.metadata.positions is not None:
+            return
+        stashed = getattr(
+            self.layerwise_model.vllm_model,
+            "_lmcache_mrope_positions",
+            None,
+        )
+        if stashed is not None:
+            self.metadata.positions = stashed.to(
+                device, dtype=torch.int64,
+            ).contiguous()
+        else:
+            self.metadata.positions = torch.arange(
+                full_n, device=device, dtype=torch.int64,
+            )
+
     def process_qkv(
         self,
         q: torch.Tensor,
@@ -125,12 +199,38 @@ class LMCBlender:
 
         old_k, old_v = self.gpu_connector.get_kv(layer_id)
 
-        if attn_output is None:
-            attn_output = torch.empty(
-                q.shape,
-                dtype=q.dtype,
-                device=q.device,
-            )
+        _defer_check_output = (
+            attn_output is None
+            and layer_id in self.common_metadata.check_layers
+        )
+        if attn_output is None and not _defer_check_output:
+            # Full-N (pre-selection) layers under PCP shard the recompute
+            # attention by owned query, so the output buffer only needs the
+            # owned shard (~N/P) instead of the full-N (N, q_size) tensor
+            # (~2 GiB at 250K). imp_indices is None exactly on the full-N
+            # layers; post-check layers (q already sliced to M) keep q.shape.
+            _ao_shape = q.shape
+            if self.metadata.imp_indices is None:
+                _owned = self._pcp_fulln_owned(q.shape[0], q.device)
+                if _owned is not None:
+                    _ao_shape = (int(_owned.shape[0]),) + tuple(q.shape[1:])
+            _attn_chunk = int(os.environ.get("SAGE_BLEND_CHUNK_SIZE", "0"))
+            if (
+                _ao_shape == q.shape
+                and self.metadata.imp_indices is None
+                and _attn_chunk > 0
+                and q.shape[0] > _attn_chunk
+            ):
+                # The model executor computes full-prefix attention in query
+                # chunks and overwrites Q after each chunk has consumed it.
+                # Reusing Q avoids a second full-N q-sized output tensor.
+                attn_output = q
+            else:
+                attn_output = torch.empty(
+                    _ao_shape,
+                    dtype=q.dtype,
+                    device=q.device,
+                )
 
         # perform positional encoding
         if self.metadata.positions is None:
@@ -195,7 +295,30 @@ class LMCBlender:
             if q.is_cuda:
                 torch.cuda.synchronize()
             rotary_t0 = time.perf_counter()
-        q, k = attn_layer.rotary_emb(self.metadata.positions, q, k)
+        # Apply rotary in token chunks (gated by SAGE_BLEND_CHUNK_SIZE) so the
+        # kernel's per-call output transient is bounded by chunk_size instead
+        # of the full N tokens. Under PCP (tp=1) the unsharded full-N rotary
+        # output (N x q_size) is ~2 GiB at 250K and OOMs; chunking caps it to
+        # ~chunk_size x q_size. M-RoPE rotates each token independently, so
+        # chunking is exact. q/k are views into the pre-allocated qkv buffer,
+        # so writing each chunk's result back in place adds no full-N alloc.
+        _rope_chunk = int(os.environ.get("SAGE_BLEND_CHUNK_SIZE", "0"))
+        _rope_n = q.shape[0]
+        if _rope_chunk > 0 and _rope_n > _rope_chunk:
+            _pos = self.metadata.positions
+            for _s in range(0, _rope_n, _rope_chunk):
+                _e = min(_s + _rope_chunk, _rope_n)
+                if _pos.ndim == 1:
+                    _pos_c = _pos[_s:_e]
+                else:
+                    _pos_c = _pos[..., _s:_e].contiguous()
+                _q_c, _k_c = attn_layer.rotary_emb(
+                    _pos_c, q[_s:_e], k[_s:_e]
+                )
+                q[_s:_e] = _q_c
+                k[_s:_e] = _k_c
+        else:
+            q, k = attn_layer.rotary_emb(self.metadata.positions, q, k)
         if timing_enabled:
             if q.is_cuda:
                 torch.cuda.synchronize()
@@ -221,6 +344,8 @@ class LMCBlender:
                     and layer_id not in self.common_metadata.check_layers
                 ):
                     return q, k, v, residual, attn_output, attn_metadata
+                # Stage-2 PCP: shard recompute across ranks by ownership.
+                top_indices = self._pcp_shard_owned(top_indices)
                 q = q[top_indices]
                 k = k[top_indices]
                 v = v[top_indices]
@@ -237,8 +362,21 @@ class LMCBlender:
                         self.metadata.positions = (
                             self.metadata.positions[:, top_indices]
                         )
-                attn_output = attn_output[:top_indices.shape[0]]
-                attn_metadata.update_from_top_indices(top_indices)
+                if attn_output is None:
+                    attn_output = torch.empty_like(q)
+                else:
+                    attn_output = attn_output[:top_indices.shape[0]]
+                # Dense SDPA mask is needed for chunked-blend accuracy but
+                # materializes an [M, N] tensor (~GBs at long context, OOMs
+                # at 250K). Default ON for accuracy; set
+                # SAGE_MAGNET_USE_SDPA_MASK=0 to skip it for TTFT (memory-
+                # efficient flash path, matching cacheblend's default).
+                _mag_use_sdpa = (
+                    os.environ.get("SAGE_MAGNET_USE_SDPA_MASK", "1") == "1"
+                )
+                attn_metadata.update_from_top_indices(
+                    top_indices, skip_dense_mask=not _mag_use_sdpa,
+                )
                 self._last_imp_indices = top_indices.detach().clone()
             # Write blended K, V back at every layer for selected tokens.
             old_k[self.metadata.imp_indices] = k
@@ -258,6 +396,8 @@ class LMCBlender:
             # Fast path: 0% ratio, no suffix, not incremental → skip everything
             if scoring_only and suffix_len == 0 and not self.metadata.capture_full_ranking:
                 self.metadata.imp_indices = None
+                if attn_output is None:
+                    attn_output = torch.empty_like(q)
                 return q, k, v, residual, attn_output, attn_metadata
             # Sync cacheblend at 0% with suffix: skip scoring, just recompute suffix
             if scoring_only and suffix_len > 0 and not self.metadata.capture_full_ranking:
@@ -265,6 +405,8 @@ class LMCBlender:
                 top_indices = torch.arange(
                     non_suffix_len, total_len, device=q.device,
                 )
+                # Stage-2 PCP: shard recompute across ranks by ownership.
+                top_indices = self._pcp_shard_owned(top_indices)
                 k, v = k[top_indices], v[top_indices]
                 q = q[top_indices]
                 residual = residual[top_indices]
@@ -275,7 +417,10 @@ class LMCBlender:
                     self.metadata.positions = self.metadata.positions[top_indices]
                 else:
                     self.metadata.positions = self.metadata.positions[:, top_indices]
-                attn_output = attn_output[:top_indices.shape[0]]
+                if attn_output is None:
+                    attn_output = torch.empty_like(q)
+                else:
+                    attn_output = attn_output[:top_indices.shape[0]]
                 _cb_use_sdpa = (
                     os.environ.get("LMCACHE_CACHEBLEND_USE_SDPA_MASK", "0")
                     == "1"
@@ -300,16 +445,35 @@ class LMCBlender:
             )
             if candidate_indices is not None and candidate_indices.numel() == 0:
                 self.metadata.imp_indices = None
+                if attn_output is None:
+                    attn_output = torch.empty_like(q)
                 return q, k, v, residual, attn_output, attn_metadata
 
             # Compute diff_k only on non-suffix tokens; suffix is always
             # recomputed (matching original CacheBlend's approach).
             non_suffix_len = total_len - suffix_len
-            diff_k = torch.sum(
-                (k[:non_suffix_len].to(torch.float32)
-                 - old_k[:non_suffix_len].to(torch.float32)) ** 2,
-                dim=[1],
-            )
+            _dk_chunk = int(os.environ.get("SAGE_BLEND_CHUNK_SIZE", "0"))
+            if _dk_chunk > 0 and non_suffix_len > _dk_chunk:
+                # Chunk the per-token L2 so the (k - old_k)^2 fp32 intermediate
+                # is bounded by chunk_size rows instead of full-N (~1 GiB at
+                # 250K, which OOMs under PCP's tight budget). The per-token sum
+                # is independent across tokens, so chunking is exact.
+                diff_k = torch.empty(
+                    non_suffix_len, dtype=torch.float32, device=k.device,
+                )
+                for _s in range(0, non_suffix_len, _dk_chunk):
+                    _e = min(_s + _dk_chunk, non_suffix_len)
+                    diff_k[_s:_e] = torch.sum(
+                        (k[_s:_e].to(torch.float32)
+                         - old_k[_s:_e].to(torch.float32)) ** 2,
+                        dim=[1],
+                    )
+            else:
+                diff_k = torch.sum(
+                    (k[:non_suffix_len].to(torch.float32)
+                     - old_k[:non_suffix_len].to(torch.float32)) ** 2,
+                    dim=[1],
+                )
             # ── TP fix: diff_k reduces over LOCAL KV heads only. At
             # TP > 1 each rank produces a different per-token L2 score
             # because each holds a different head shard. Without an
@@ -339,6 +503,20 @@ class LMCBlender:
                         "[SAGE_TP_FIX] diff_k all_reduce failed (%s); "
                         "per-rank diff will diverge", _e,
                     )
+            # SAGE_DUMP_DIFFK (debug): dump the per-token KV-damage (diff_k) at
+            # the check layer to inspect whether a cut's residual damage is
+            # CONCENTRATED or DIFFUSE. One file per (request, check-layer call).
+            if os.environ.get("SAGE_DUMP_DIFFK", "0") == "1":
+                _dd = os.environ.get("SAGE_DUMP_DIFFK_DIR", "/tmp/diffk_dump")
+                os.makedirs(_dd, exist_ok=True)
+                _n = len([f for f in os.listdir(_dd) if f.endswith(".pt")])
+                torch.save({
+                    "diff_k": diff_k.detach().float().cpu(),
+                    "non_suffix_len": int(non_suffix_len),
+                    "layer_id": int(layer_id),
+                    "positions": (self.metadata.positions.detach().cpu()
+                                  if self.metadata.positions is not None else None),
+                }, os.path.join(_dd, f"diffk_{_n:04d}.pt"))
             if self.metadata.capture_full_ranking:
                 if candidate_indices is not None:
                     # Filter candidate_indices to non-suffix range
@@ -356,6 +534,8 @@ class LMCBlender:
 
             if scoring_only:
                 self.metadata.imp_indices = None
+                if attn_output is None:
+                    attn_output = torch.empty_like(q)
                 return q, k, v, residual, attn_output, attn_metadata
 
             # Select topk from non-suffix tokens only
@@ -389,6 +569,8 @@ class LMCBlender:
                 )
                 top_indices = torch.cat([top_indices, suffix_indices])
             top_indices, _ = torch.sort(top_indices)
+            # Stage-2 PCP: shard recompute across ranks by storage ownership.
+            top_indices = self._pcp_shard_owned(top_indices)
 
             k, v = k[top_indices], v[top_indices]
             q = q[top_indices]
@@ -399,7 +581,10 @@ class LMCBlender:
                 self.metadata.positions = self.metadata.positions[top_indices]
             else:
                 self.metadata.positions = self.metadata.positions[:, top_indices]
-            attn_output = attn_output[:len(top_indices)]
+            if attn_output is None:
+                attn_output = torch.empty_like(q)
+            else:
+                attn_output = attn_output[:len(top_indices)]
             _cb_use_sdpa = (
                 os.environ.get("LMCACHE_CACHEBLEND_USE_SDPA_MASK", "0")
                 == "1"
@@ -557,16 +742,85 @@ class LMCBlender:
             **kwargs
         )
 
+        # SAGE blend per-layer timing instrumentation (zero-overhead).
+        # Enable with SAGE_BLEND_PHASE_TIMING=1. Uses CUDA events recorded
+        # inline (record() is a host-side enqueue, near-free) and syncs
+        # ONCE at the very end to query elapsed_time(). Reports per-layer
+        # retrieve vs compute_layer wall-time + min/avg/max stats.
+        import os as _bdt_os
+        import time as _bdt_t
+        _bdt_enabled = _bdt_os.environ.get("SAGE_BLEND_PHASE_TIMING", "0") == "1"
+        if _bdt_enabled:
+            import torch as _bdt_torch
+            _mk = lambda: _bdt_torch.cuda.Event(enable_timing=True)
+            _ev_first_retr_s = _mk()
+            _ev_first_retr_e = _mk()
+            _ev_retr_s = [_mk() for _ in range(max_layers_to_process)]
+            _ev_retr_e = [_mk() for _ in range(max_layers_to_process)]
+            _ev_comp_s = [_mk() for _ in range(max_layers_to_process)]
+            _ev_comp_e = [_mk() for _ in range(max_layers_to_process)]
+            _ev_final_retr_s = _mk()
+            _ev_final_retr_e = _mk()
+            _bdt_t0_wall = _bdt_t.perf_counter()
+            _ev_first_retr_s.record()
         next(layerwise_gpu_retriever)
+        if _bdt_enabled:
+            _ev_first_retr_e.record()
         yield
 
         for layer_id in range(max_layers_to_process):
+            if _bdt_enabled:
+                _ev_retr_s[layer_id].record()
             next(layerwise_gpu_retriever)
+            if _bdt_enabled:
+                _ev_retr_e[layer_id].record()
+                _ev_comp_s[layer_id].record()
             next(layerwise_model_executor)
+            if _bdt_enabled:
+                _ev_comp_e[layer_id].record()
             yield
 
         # Final cleanup (write last layer back and finalize)
+        if _bdt_enabled:
+            _ev_final_retr_s.record()
         next(layerwise_gpu_retriever)
+        if _bdt_enabled:
+            _ev_final_retr_e.record()
+            # ONE sync at the very end — all prior events have already been
+            # enqueued, this just blocks until the GPU drains them so we
+            # can call elapsed_time() safely.
+            _bdt_torch.cuda.synchronize()
+            _bdt_total_wall_ms = (_bdt_t.perf_counter() - _bdt_t0_wall) * 1000
+            _bdt_first = _ev_first_retr_s.elapsed_time(_ev_first_retr_e)
+            _bdt_final = _ev_final_retr_s.elapsed_time(_ev_final_retr_e)
+            _t_retr = [
+                _ev_retr_s[i].elapsed_time(_ev_retr_e[i])
+                for i in range(max_layers_to_process)
+            ]
+            _t_comp = [
+                _ev_comp_s[i].elapsed_time(_ev_comp_e[i])
+                for i in range(max_layers_to_process)
+            ]
+            _retr_sum = sum(_t_retr) + _bdt_first + _bdt_final
+            _comp_sum = sum(_t_comp)
+            _L = max_layers_to_process
+            logger.warning(
+                "[BLEND_PHASE_TIMING] wall=%.0fms gpu_sum=%.0fms "
+                "(retr=%.0fms[%.1f%%] comp=%.0fms[%.1f%%]) "
+                "| L=%d retr/L: min=%.1f avg=%.1f max=%.1f "
+                "| comp/L: min=%.1f avg=%.1f max=%.1f "
+                "| first_retr=%.1f final_retr=%.1f",
+                _bdt_total_wall_ms,
+                _retr_sum + _comp_sum,
+                _retr_sum,
+                100 * _retr_sum / max(1.0, _bdt_total_wall_ms),
+                _comp_sum,
+                100 * _comp_sum / max(1.0, _bdt_total_wall_ms),
+                _L,
+                min(_t_retr), sum(_t_retr) / _L, max(_t_retr),
+                min(_t_comp), sum(_t_comp) / _L, max(_t_comp),
+                _bdt_first, _bdt_final,
+            )
 
         self.metadata.clean()
         yield

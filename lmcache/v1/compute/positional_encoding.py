@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from typing import Any, Callable, Dict, Optional
+import math
 
 # Third Party
 from vllm.model_executor.layers.rotary_embedding import get_rope as vllm_get_rope
+from vllm.model_executor.layers.rotary_embedding.yarn_scaling_rope import (
+    YaRNScalingRotaryEmbedding,
+)
 import torch
 import time
 
@@ -16,8 +20,39 @@ if torch.cuda.is_available():
 
 logger = init_logger(__name__)
 
-# TODO(Jiayi): Add and test more types of rope
-# (e.g., rope scaling, (non-)neox style, dtype, etc.)
+def recovery_magnitude(rope) -> float:
+    """Static YaRN uses one position-independent magnitude for Q and K.
+
+    Do not infer support for dynamic/per-position scaling from an arbitrary
+    object's attributes. Other existing model paths retain their old behavior.
+    """
+    if not isinstance(rope, YaRNScalingRotaryEmbedding):
+        return 1.0
+    scale = float(rope.mscale)
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("Static YaRN recovery requires a finite positive mscale")
+    return scale
+
+
+def recovery_cos_sin_cache(rope):
+    """Unit-magnitude rotations for the existing dense AND paged kernels.
+
+    Given K_old = m R(old) K, recovery must apply R(new) R(old)^T;
+    multiplying two magnitude-scaled tables would incorrectly add m**2.
+    Normalize once, without mutating vLLM's forward table. Static YaRN's
+    full extended table supplies the frequencies and position coverage.
+    Unscaled RoPE returns the original tensor, preserving the legacy path.
+    """
+    scale = recovery_magnitude(rope)
+    cache = rope.cos_sin_cache
+    if scale == 1.0:
+        return cache
+    # Use the model's own FP32 table computation before its BF16/FP16 cast.
+    # Dividing an already-quantized scaled table and casting again introduces
+    # a second rounding step and avoidable norm drift on reverse remaps.
+    with torch.device(cache.device):
+        precise_cache = rope._compute_cos_sin_cache()
+    return (precise_cache / scale).to(dtype=cache.dtype).contiguous()
 
 
 class BasicReverseRope:
@@ -25,6 +60,7 @@ class BasicReverseRope:
         self.rope = rope
         self.rotary_dim = rotary_dim
         self.is_neox_style = is_neox_style
+        self.magnitude = recovery_magnitude(rope)
 
     def do_shuffle(self, t):
         original_shape = t.shape
@@ -47,6 +83,11 @@ class BasicReverseRope:
         nq, nk = self.rope(positions, sq, sk)
         fq = self.do_shuffle(nq)
         fk = self.do_shuffle(nk)
+        if self.magnitude != 1.0:
+            # Conjugation reverses the angle, not the magnitude. The forward
+            # and conjugate transforms each contribute one factor of m.
+            fq = fq / (self.magnitude ** 2)
+            fk = fk / (self.magnitude ** 2)
         return fq, fk
 
     def __call__(self, positions, q, k):
@@ -63,7 +104,7 @@ class FusedRope:
         self.rope = rope
         self.is_neox_style = is_neox_style
         self.head_size = rope.head_size
-        self.cos_sin_cache = rope.cos_sin_cache
+        self.cos_sin_cache = recovery_cos_sin_cache(rope)
 
     def fused_encode(self, old_positions, new_positions, k):
         num_tokens = k.shape[0]
@@ -88,11 +129,12 @@ class PagedRopeInplace:
     multi-layer kernel called by gpu_connector.rope_correction_inplace.
     """
 
-    def __init__(self, rope, is_neox_style):
+    def __init__(self, rope, is_neox_style, *, recovery_cache=None):
         self.rope = rope
         self.is_neox_style = is_neox_style
         self.head_size = rope.head_size
-        self.cos_sin_cache = rope.cos_sin_cache
+        self.cos_sin_cache = (recovery_cos_sin_cache(rope)
+                              if recovery_cache is None else recovery_cache)
         self._cos_sin_cache_device = None
 
 
@@ -224,9 +266,9 @@ def get_fused_rope_from_rotary_emb(
     the model's existing rotary_emb which already has the correct
     cos_sin_cache with any rope_scaling applied.
 
-    This supports all RoPE variants (default, llama3, yarn, etc.)
-    since the cos_sin_cache is pre-computed by vLLM with the correct
-    scaling factors.
+    Static YaRN additionally normalizes the recovery table's magnitude.
+    This is not a claim of support for arbitrary dynamic/per-position
+    scaling. The original model table is never modified.
 
     :param rotary_emb: The vLLM model's RotaryEmbedding instance
         (from model.layers[0].self_attn.rotary_emb).

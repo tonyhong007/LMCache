@@ -338,6 +338,8 @@ class ReqMeta:
     sage_chunk_boundaries: Optional[list[int]] = None
     # Number of query/suffix tokens that should always be recomputed during blending.
     query_token_count: int = 0
+    # Absolute [start, end) prompt-token ranges eligible for deferred repair.
+    sage_repair_ranges: Optional[list[tuple[int, int]]] = None
     # Number of emitted output tokens observed by scheduler for this request.
     # Used to detect pre-TTFT step (num_output_tokens <= 0).
     num_output_tokens: int = 0
@@ -487,6 +489,7 @@ class ReqMeta:
 @dataclass
 class LMCacheConnectorMetadata(KVConnectorMetadata):
     requests: list[ReqMeta] = field(default_factory=list)
+    metadata_reset_req_ids: list[str] = field(default_factory=list)
     @_lmcache_nvtx_annotate
     def add_request(self, req_meta: ReqMeta) -> None:
         """Add a request to the metadata.
@@ -1079,8 +1082,23 @@ class LMCacheConnectorV1Impl:
                     getattr(request, "req_id", None)
                 )
             )
+        logger.info(
+            "[SAGE_MM_BLENDER] _stash_mm_for_blender called: req=%s "
+            "n_mm_features=%d",
+            getattr(request, "req_id", None),
+            len(mm_features) if mm_features else 0,
+        )
         if not mm_features:
             return False
+        # SAGE_STASH_TIMING: sub-phase timing inside _stash_mm_for_blender.
+        # The function is hot — observed at ~2.7s in the host_timing run.
+        # Buckets: setup, per-feature loop (32 iters), .cpu+cat, GPU move,
+        # mrope positions.
+        import time as _stt
+        _stt_enabled = os.environ.get(
+            "SAGE_BLEND_HOST_TIMING", "0",
+        ) == "1"
+        _stt_t0 = _stt.perf_counter() if _stt_enabled else 0.0
         # Concat all video embeddings in position order. is_multimodal
         # mask is True wherever the prompt has a vision_pad position
         # (per each feature's mm_position.is_embed sub-mask).
@@ -1089,16 +1107,61 @@ class LMCacheConnectorV1Impl:
         emb_tensors = []
         N = int(blend_tokens.shape[0])
         is_mm = _torch.zeros(N, dtype=_torch.bool, device=blend_tokens.device)
-        for feat in feats:
+        model = self.blender.layerwise_model.vllm_model
+        # SAGE multimodal: prefer captured chunks' inline encoder output
+        # (no apply_model round-trip needed). The capture is populated
+        # during chunks' prefill by VLLMModelTracker's wrapped
+        # `_process_video_input`. We only fall back to per-feature
+        # video_embeds lookup if the capture is empty.
+        try:
+            from lmcache.v1.compute.models.utils import VLLMModelTracker
+            captured = VLLMModelTracker.get_captured_mm_embeds()
+        except Exception:
+            captured = []
+        # When deepstack is disabled at blend time (TTFT-only mode), the
+        # blender only needs the main visual channels — slice off the
+        # multiscale (deepstack) channels before the GPU move so we don't
+        # allocate 4× the memory at 250K-token scale (8 GB → 2 GB).
+        import os as _os
+        _skip_deep = _os.environ.get("LMC_BLENDER_SKIP_DEEPSTACK", "0") == "1"
+        _outer = getattr(model, "_lmcache_outer_mm_model", None)
+        _visual_dim = getattr(_outer, "visual_dim", None) if _outer else None
+        def _maybe_trim(emb):
+            if _skip_deep and emb is not None and emb.ndim == 2:
+                _vd = _visual_dim or (emb.shape[-1] // 4)
+                if emb.shape[-1] > _vd:
+                    return emb[:, :_vd].contiguous()
+            return emb
+        if _stt_enabled:
+            _stt_t_setup = _stt.perf_counter()
+        # Assemble on CPU (the captures are CPU tensors) and move only the
+        # final (N, visual_dim) tensor to GPU. Avoids the peak of 32
+        # per-video GPU tensors + cat output simultaneously living on GPU.
+        #
+        # Optimization (Option A): two-pass — first collect raw source
+        # tensors (no per-feature trim/copy), then write trimmed slices
+        # directly into a single pre-allocated output buffer. This
+        # eliminates the ~2 GB of intermediate tensors created by 32×
+        # _maybe_trim + cat, saving ~1 s of CPU memory bandwidth at 250K
+        # context. The is_mm mask build is unchanged (already cheap).
+        emb_sources = []  # raw (potentially full-channel) source tensors
+        for i, feat in enumerate(feats):
             data = feat.data
-            if "video_embeds" in data:
-                emb_tensors.append(data["video_embeds"].data.cuda())
+            if i < len(captured):
+                src = captured[i]
+            elif "video_embeds" in data:
+                src = data["video_embeds"].data
             elif "image_embeds" in data:
-                emb_tensors.append(data["image_embeds"].data.cuda())
+                src = data["image_embeds"].data
             else:
-                # No precomputed embeds (would need to call encoder
-                # ourselves) — skip stash, blender uses default path.
+                # No precomputed embeds and nothing captured. Caller must
+                # pre-encode and broadcast corrected mm_features OR enable
+                # the inline-encoder capture path (VLLMModelTracker
+                # wrapper) before blender runs.
                 return False
+            if src.is_cuda:
+                src = src.cpu()
+            emb_sources.append(src)
             pos = feat.mm_position
             if pos.is_embed is not None:
                 local_mask = pos.is_embed.to(blend_tokens.device)
@@ -1106,10 +1169,75 @@ class LMCacheConnectorV1Impl:
                 seg_len = end - pos.offset
                 if seg_len > 0:
                     is_mm[pos.offset : end] |= local_mask[:seg_len]
-        if not emb_tensors:
+        if not emb_sources:
             return False
-        full_embeds = _torch.cat(emb_tensors, dim=0)
-        model = self.blender.layerwise_model.vllm_model
+        if _stt_enabled:
+            _stt_t_loop = _stt.perf_counter()
+        # Concatenate per-video embeds. Keep the result on CPU when
+        # SKIP_DEEPSTACK is set so base.py compute_layer can stream MM
+        # slices to GPU in batches (peak GPU drops from ~3.76 GiB to
+        # ~2.13 GiB at 250K-token scale). The accuracy path (full
+        # deepstack) still needs mm_embeds on GPU for the wrapper's
+        # multimodal_embeddings argument.
+        _mem_pre = _torch.cuda.memory_allocated() / 1e9
+        # One-pass fused trim+cat: pre-allocate the output buffer and
+        # write each (trimmed) source slice directly into its offset.
+        # Avoids the 32 intermediate trimmed tensors (~2 GB of CPU
+        # writes) that the old per-feature _maybe_trim + cat produced.
+        _src0 = emb_sources[0]
+        _full_dim = _src0.shape[-1]
+        if (
+            _skip_deep and _src0.ndim == 2
+            and _visual_dim is not None and _full_dim > _visual_dim
+        ):
+            _out_dim = _visual_dim
+            _do_trim = True
+        else:
+            # Fallback to legacy _maybe_trim semantics (visual_dim=full/4
+            # when unspecified, only trim if input is wider).
+            if _skip_deep and _src0.ndim == 2:
+                _vd_inferred = _full_dim // 4
+                if _full_dim > _vd_inferred:
+                    _out_dim = _vd_inferred
+                    _do_trim = True
+                else:
+                    _out_dim = _full_dim
+                    _do_trim = False
+            else:
+                _out_dim = _full_dim
+                _do_trim = False
+        _n_total = sum(int(s.shape[0]) for s in emb_sources)
+        if _stt_enabled:
+            _stt_t_cpu_a = _stt.perf_counter()
+        full_embeds_cpu = _torch.empty(
+            (_n_total, _out_dim), dtype=_src0.dtype, device="cpu",
+        )
+        if _stt_enabled:
+            _stt_t_cpu_b = _stt.perf_counter()
+        _off = 0
+        for _src in emb_sources:
+            _n = int(_src.shape[0])
+            if _do_trim:
+                full_embeds_cpu[_off:_off + _n] = _src[:, :_out_dim]
+            else:
+                full_embeds_cpu[_off:_off + _n] = _src
+            _off += _n
+        if _stt_enabled:
+            _stt_t_cat_b = _stt.perf_counter()
+        _mem_post_cat = _torch.cuda.memory_allocated() / 1e9
+        if _skip_deep:
+            full_embeds = full_embeds_cpu  # CPU; base.py streams from here
+        else:
+            full_embeds = full_embeds_cpu.cuda(non_blocking=True)
+            del full_embeds_cpu
+        _mem_post_assign = _torch.cuda.memory_allocated() / 1e9
+        if _stt_enabled:
+            _stt_t_after_move = _stt.perf_counter()
+        logger.info(
+            f"[SAGE_STASH_MEM] pre={_mem_pre:.2f} post_cat={_mem_post_cat:.2f} "
+            f"post_assign={_mem_post_assign:.2f} GiB skip_deep={_skip_deep} "
+            f"shape={tuple(full_embeds.shape)} dev={full_embeds.device}"
+        )
         model._lmcache_blender_mm_embeds = full_embeds
         model._lmcache_blender_is_mm = is_mm
         # M-RoPE positions: prefer the bench-side precomputed value
@@ -1155,9 +1283,36 @@ class LMCacheConnectorV1Impl:
             "for request=%s",
             tuple(full_embeds.shape), int(is_mm.sum()), request.req_id,
         )
+        if _stt_enabled:
+            _stt_t_end = _stt.perf_counter()
+            _setup_ms = (_stt_t_setup - _stt_t0) * 1000
+            _loop_ms = (_stt_t_loop - _stt_t_setup) * 1000
+            _alloc_ms = (_stt_t_cpu_b - _stt_t_cpu_a) * 1000
+            _fill_ms = (_stt_t_cat_b - _stt_t_cpu_b) * 1000
+            _gpumove_ms = (_stt_t_after_move - _stt_t_cat_b) * 1000
+            _mrope_ms = (_stt_t_end - _stt_t_after_move) * 1000
+            _total_ms = (_stt_t_end - _stt_t0) * 1000
+            logger.warning(
+                "[SAGE_STASH_TIMING] total=%.1fms setup=%.1fms "
+                "loop(32 feats, sources only)=%.1fms "
+                "alloc_out=%.1fms fill(direct trim+write)=%.1fms "
+                "gpu_move=%.1fms mrope+misc=%.1fms",
+                _total_ms, _setup_ms, _loop_ms, _alloc_ms, _fill_ms,
+                _gpumove_ms, _mrope_ms,
+            )
         return True
 
     def _unstash_mm_for_blender(self) -> None:
+        # Also clear the per-worker captured mm_embeds list so the NEXT
+        # parent's chunks start with an empty capture. Otherwise the
+        # next parent's blender would prefer-read this parent's stale
+        # captured embeds (length matches by accident → silent wrong
+        # output for multi-sample runs like chunked_acc_bench).
+        try:
+            from lmcache.v1.compute.models.utils import VLLMModelTracker
+            VLLMModelTracker.reset_captured_mm_embeds()
+        except Exception:
+            pass
         model = self.blender.layerwise_model.vllm_model
         for attr in (
             "_lmcache_blender_mm_embeds",
@@ -1166,6 +1321,28 @@ class LMCacheConnectorV1Impl:
         ):
             if hasattr(model, attr):
                 delattr(model, attr)
+
+    def _get_hybrid_sliding_window(self):
+        """Max sliding-window (left) across the model's attention layers,
+        or None for uniform-attention models. Cached after first call."""
+        if hasattr(self, "_hybrid_swa_window"):
+            return self._hybrid_swa_window
+        w = None
+        try:
+            for al in self.blender.layerwise_model.vllm_attn_layers:
+                sw = getattr(al.impl, "sliding_window", None)
+                if sw is None:
+                    continue
+                if isinstance(sw, (tuple, list)):
+                    swl = int(sw[0])
+                else:
+                    swl = int(sw)
+                if swl > 0:
+                    w = max(w or 0, swl)
+        except Exception:
+            w = None
+        self._hybrid_swa_window = w
+        return w
 
     def _assert_rope_adjusted(self, req_id: str, context: str) -> None:
         """Guard any blend/recompute entry against a stale layer-0 K.
@@ -1219,6 +1396,68 @@ class LMCacheConnectorV1Impl:
             f"RoPE prepass: no block_table for {req_id}"
         )
         rope_block_table = rope_block_table.to(dtype=torch.int64).contiguous()
+
+        # ── PCP RoPE correction ──
+        # Under PCP the parent KV is interleaved 1/P per rank: this rank owns
+        # global positions p where p % P == R. Chunk boundaries are block-
+        # aligned (multiples of block_size, hence of P), so the chunk-virtual
+        # and parent-contiguous interleave ownership match → the virtual→
+        # contiguous remap is within-rank, and for block-aligned chunk lengths
+        # it is a no-op (data already at the contiguous slots). So we only need
+        # the chunk-local → absolute RoPE correction, applied to this rank's
+        # owned tokens at their owned slots with their GLOBAL positions.
+        _pcp_ws, _pcp_rank = 1, 0
+        try:
+            from vllm.distributed.parallel_state import get_pcp_group
+            _pg = get_pcp_group()
+            if _pg is not None and _pg.world_size > 1:
+                _pcp_ws = _pg.world_size
+                _pcp_rank = _pg.rank_in_group
+        except Exception:
+            _pcp_ws, _pcp_rank = 1, 0
+
+        if _pcp_ws > 1:
+            if os.environ.get("SAGE_PCP_DBG", "0") == "1" and _pcp_rank == 0:
+                _abt = rope_block_table.detach().cpu().tolist()
+                _sm = slot_mapping.detach().cpu().tolist()
+                logger.warning(
+                    "[SAGE_PCP_LAYOUT] N=%d P=%d R=%d slot_mapping_len=%d "
+                    "block_table_len=%d block_table[:8]=%s block_table[-4:]=%s "
+                    "slot_mapping[:20]=%s chunk_boundaries=%s",
+                    num_tokens, _pcp_ws, _pcp_rank, len(_sm), len(_abt),
+                    _abt[:8], _abt[-4:], _sm[:20], list(chunk_boundaries),
+                )
+            owned_pos = torch.arange(
+                _pcp_rank, num_tokens, _pcp_ws,
+                device=slot_mapping.device, dtype=torch.int64,
+            )
+            L_R = int(owned_pos.numel())
+            owned_slots = slot_mapping[:L_R].to(
+                device=slot_mapping.device, dtype=torch.int64,
+            ).contiguous()
+            gc = self.blender.gpu_connector
+            saved_kvcaches = gc.kvcaches
+            saved_num_layers = getattr(gc, "num_layers", None)
+            layer_start = 0
+            layer_end = len(kvcaches)
+            if layer_range is not None:
+                layer_start, layer_end = layer_range
+            target_kvcaches = kvcaches[layer_start:layer_end]
+            if target_kvcaches:
+                gc.num_layers = len(target_kvcaches)
+                gc.rope_correction_inplace(
+                    slot_mapping=owned_slots,
+                    chunk_boundaries=chunk_boundaries,
+                    num_tokens=L_R,
+                    kvcaches=target_kvcaches,
+                    global_positions=owned_pos,
+                )
+            gc.kvcaches = saved_kvcaches
+            if saved_num_layers is not None:
+                gc.num_layers = saved_num_layers
+            if layer_range is None:
+                self._sage_rope_adjusted_requests.add(req_id)
+            return
 
         virtual_sm = self._compute_virtual_slot_mapping(
             contiguous_slot_mapping=slot_mapping[:num_tokens],
@@ -1629,6 +1868,45 @@ class LMCacheConnectorV1Impl:
                 "k": int(context_selected.numel()), "ctx_len": int(ctx_len),
                 "threshold": float(threshold),
             })
+
+        # ── SWA-aware boundary repair (hybrid-attention models only) ──
+        # On sliding-window models (Gemma 3), tokens within `window` of a
+        # cut have truncated-window KV on the local layers — structural
+        # damage invisible to alpha ranking. Union the cut-adjacent set
+        # with magnet's selection ("design 1"). No-op on uniform models
+        # (window=None). Only SELECTIVE when chunk > window: at
+        # chunk <= window this degenerates toward full recompute (use
+        # larger chunks, or halo prefill when small chunks are required).
+        # First chunk (boundary 0) excluded: sequence starts are exact.
+        if os.environ.get("SAGE_SWA_BOUNDARY_RECOMPUTE", "1") == "1":
+            _swa_w = self._get_hybrid_sliding_window()
+            if _swa_w is not None and chunk_boundaries:
+                _bnds = sorted(
+                    int(b) for b in chunk_boundaries if 0 < int(b) < ctx_len
+                )
+                if _bnds:
+                    _bset = torch.cat([
+                        torch.arange(
+                            _b, min(_b + _swa_w, ctx_len),
+                            device=device, dtype=torch.long,
+                        )
+                        for _b in _bnds
+                    ])
+                    _pre_n = int(context_selected.numel())
+                    context_selected = torch.unique(
+                        torch.cat(
+                            [context_selected.to(torch.long), _bset]
+                        ),
+                        sorted=True,
+                    )
+                    logger.info(
+                        "[SAGE_SWA_BOUNDARY] req=%s window=%d cuts=%d "
+                        "boundary_tokens=%d magnet_selected=%d "
+                        "union=%d/%d (effective_ratio=%.3f)",
+                        req_id, _swa_w, len(_bnds), int(_bset.numel()),
+                        _pre_n, int(context_selected.numel()), ctx_len,
+                        float(context_selected.numel()) / max(1, ctx_len),
+                    )
         suffix_indices = torch.arange(
             ctx_len, N, device=device, dtype=torch.long,
         )
@@ -1636,6 +1914,17 @@ class LMCacheConnectorV1Impl:
         selected = torch.unique(selected, sorted=True)
 
         selected_count = int(selected.numel()) if selected is not None else 0
+        logger.info(
+            "[SAGE_MAGNET_SELECT] request=%s mode=%s context=%d "
+            "candidates=%d selected_context=%d suffix=%d selected_total=%d",
+            req_id,
+            _sel_mode,
+            ctx_len,
+            _effective_len,
+            int(context_selected.numel()),
+            suffix_len,
+            selected_count,
+        )
 
         # ── Pass 2: targeted recompute using pre-selected indices ──
         if selected is not None and selected.numel() > 0:
@@ -2380,6 +2669,171 @@ class LMCacheConnectorV1Impl:
             except Exception:
                 pass
 
+    def sage_score_layer0_partition(
+        self,
+        token_ids: torch.Tensor,
+        num_partitions: int,
+        strategy: Optional[str] = None,
+        query_token_count: int = 0,
+    ) -> list:
+        """Compute partition boundary STARTS [0, c1, ..., c_{K-1}] for ONE
+        submission by running the real model's layer 0 and (for smart) banding
+        its attention into a 1-D cut-cost DP.
+
+        strategy: "uniform" | "smart"; falls back to env SAGE_PARTITION_STRATEGY
+        (default "uniform"). The suffix (last query_token_count tokens) is kept
+        out of the cut region (always recomputed by the blend).
+        """
+        import os
+
+        from lmcache.v1.compute.blend import partition as _part
+
+        strategy = (
+            strategy or os.environ.get("SAGE_PARTITION_STRATEGY", "uniform")
+        )
+        N = (
+            int(token_ids.shape[0])
+            if hasattr(token_ids, "shape")
+            else len(token_ids)
+        )
+        if num_partitions <= 1:
+            return [0]
+        if strategy == "uniform":
+            return _part.compute_partition(
+                None, None, N, num_partitions, "uniform",
+                suffix_len=int(query_token_count or 0),
+            )
+
+        # smart / adaptive: run layer-0 over the real model, band the attention.
+        lmc_model = self.blender.layerwise_model
+        tok = (
+            token_ids
+            if hasattr(token_ids, "shape")
+            else torch.tensor(token_ids, dtype=torch.long)
+        )
+        q0, k0 = lmc_model.score_layer0_qk(tok)
+        # NOTE: at TP>1 the band cost must be all-reduced across the TP group
+        # before the DP so every rank computes identical cuts (Risk R3). The
+        # video target is single-GPU (TP=1); add the all_reduce when extending.
+        boundaries = _part.compute_partition(
+            q0, k0, N, num_partitions, strategy,
+            block=int(os.environ.get("SAGE_PARTITION_BLOCK", "64")),
+            delta=float(os.environ.get("SAGE_PARTITION_DELTA", "0.5")),
+            sink_skip=int(os.environ.get("SAGE_PARTITION_SINK_SKIP", "4")),
+            min_frac=float(os.environ.get("SAGE_PARTITION_MIN_FRAC", "0.5")),
+            max_frac=float(os.environ.get("SAGE_PARTITION_MAX_FRAC", "1.5")),
+            lam=float(os.environ.get("SAGE_PARTITION_LAMBDA", "1.0")),
+            suffix_len=int(query_token_count or 0),
+        )
+        return boundaries
+
+    def sage_score_slot_costs(
+        self,
+        token_ids,
+        embeds,
+        is_mm,
+        slot_bounds_tok,
+        K: int,
+        block: int = 64,
+        delta: float = 0.5,
+        sink_skip: int = 4,
+        layer_idx: int = 0,
+    ) -> list:
+        """Per-slot-boundary cut cost for SMART video partitioning, via the
+        REAL banded attention at ``layer_idx`` (layer 0 = cheap projections;
+        deeper = partial forward, more semantic).
+
+        Stashes the video embeds so the scorer sees real frames, runs
+        score_layerN_qk + banded_cut_cost, TP-all-reduces (per-KV-head shard),
+        and samples the cost at each frame/slot boundary. Returns len(t-1).
+        """
+        import torch as _torch
+
+        from lmcache.v1.compute.blend.partition import banded_cut_cost
+
+        # Optional CUDA-synced sub-phase timing for the scoring breakdown.
+        _timing = os.environ.get("SAGE_SCORE_TIMING", "0") == "1"
+        import time as _time
+        def _sync():
+            if _timing:
+                _torch.cuda.synchronize()
+        _t_in0 = _time.perf_counter() if _timing else 0.0
+
+        lmc_model = self.blender.layerwise_model
+        vmodel = lmc_model.vllm_model
+        # Stash video embeds so embed_tokens_mm_aware substitutes vision tokens.
+        # RESTORE afterwards — leaving them set corrupts the subsequent blend,
+        # which builds its own _lmcache_blender_mm_embeds from the captures.
+        _old_emb = getattr(vmodel, "_lmcache_blender_mm_embeds", None)
+        _old_mm = getattr(vmodel, "_lmcache_blender_is_mm", None)
+        vmodel._lmcache_blender_mm_embeds = embeds.to("cuda")
+        vmodel._lmcache_blender_is_mm = is_mm.to("cuda")
+        tok = (
+            token_ids if hasattr(token_ids, "shape")
+            else _torch.tensor(list(token_ids), dtype=_torch.long)
+        )
+        N = int(tok.shape[0])
+        # flash-V band needs Nb = ceil(N/block) <= head_dim (it pads the one-hot
+        # block V to head_dim). block is hardcoded 64 by callers, so at long
+        # context (N > 64*head_dim ~= 8K) flash-V would silently fall back to the
+        # ~28x slower fp32 path. Scale block up (round to power of 2) to keep Nb
+        # under the cap and flash-V active. No-op at <=8K (block stays 64).
+        try:
+            _head_dim = int(lmc_model.vllm_attn_layers[0].head_size)
+        except Exception:
+            _head_dim = 128
+        import math as _math
+        _min_blk = _math.ceil(N / max(1, _head_dim))
+        if _min_blk > block:
+            block = 1 << max(0, _min_blk - 1).bit_length()
+        w = max(block, int(2 * delta * N / max(1, K)))
+        # Intermediate-layer attention window for the deep (l>0) scoring
+        # forward. Default = the scoring band w (true O(N*w) flash). Set
+        # SAGE_SCORE_FWD_BAND=0 to use exact full-causal flash instead.
+        _fwd_band = w
+        if os.environ.get("SAGE_SCORE_FWD_BAND", "1") != "1":
+            _fwd_band = None
+        _sync(); _t_fwd0 = _time.perf_counter() if _timing else 0.0
+        try:
+            q0, k0 = lmc_model.score_layerN_qk(
+                tok, int(layer_idx), band_w=_fwd_band,
+            )
+        finally:
+            vmodel._lmcache_blender_mm_embeds = _old_emb
+            vmodel._lmcache_blender_is_mm = _old_mm
+        _sync(); _t_fwd = (_time.perf_counter() - _t_fwd0) if _timing else 0.0
+        scale = 1.0 / (k0.shape[-1] ** 0.5)
+        # De-bias by straddling-pair count (avg crossing attn) so edge
+        # boundaries aren't artificially cheap -> no 1-slot edge chunks.
+        # SAGE_CUT_DEBIAS=0 to disable.
+        _debias = os.environ.get("SAGE_CUT_DEBIAS", "1") == "1"
+        _t_band0 = _time.perf_counter() if _timing else 0.0
+        cost = banded_cut_cost(
+            q0[:N], k0[:N], block=block, w=w, sink_skip=sink_skip, scale=scale,
+            normalize_by_count=_debias,
+        )
+        # Each rank holds a KV-head shard -> sum the banded cost across TP.
+        try:
+            from vllm.distributed import tensor_model_parallel_all_reduce
+            cost = tensor_model_parallel_all_reduce(cost.cuda())
+        except Exception:
+            pass
+        cost = cost.float().cpu()
+        _sync(); _t_band = (_time.perf_counter() - _t_band0) if _timing else 0.0
+        Nb = cost.shape[0] - 1
+        slot_costs = []
+        for b in list(slot_bounds_tok)[:-1]:   # t-1 interior slot boundaries
+            blk = max(0, min(Nb, int(round(b / block))))
+            slot_costs.append(float(cost[blk]))
+        if _timing:
+            _t_inner = _time.perf_counter() - _t_in0
+            _misc = _t_inner - _t_fwd - _t_band
+            print(f"    [SCORE-INNER L{layer_idx} N={N} w={w}] "
+                  f"forward={_t_fwd*1000:.1f} band={_t_band*1000:.1f} "
+                  f"misc={_misc*1000:.1f} inner_total={_t_inner*1000:.1f} ms",
+                  flush=True)
+        return slot_costs
+
     def sage_process_layer(
         self,
         parent_id: str,
@@ -2757,6 +3211,9 @@ class LMCacheConnectorV1Impl:
     #  and will be removed in the future.
     @_lmcache_nvtx_annotate
     def _init_kv_caches_from_forward_context(self, forward_context: "ForwardContext"):
+        # First-call detection: KV caches are bound during the first
+        # forward; pre-warm should only fire once per worker.
+        _first_call = len(self.kv_caches) == 0
         for layer_name in forward_context.no_compile_layers:
             attn_layer = forward_context.no_compile_layers[layer_name]
             if not hasattr(attn_layer, "kv_cache"):
@@ -2769,6 +3226,53 @@ class LMCacheConnectorV1Impl:
                 ]
 
         self._build_kv_layer_groups()
+
+        # SAGE pre-warm: eagerly initialize the GPU staging buffer + the
+        # PagedRopeInplace on this rank now, BEFORE the first blend request
+        # arrives. Without this, each rank's first blend triggers a lazy
+        # init that serializes across ranks (observed ~1.1 s spread vs ~1 ms
+        # when pre-warmed) — the engine then waits for the slowest rank,
+        # adding ~11 s to TTFT on a 248K-token PCP=4 run.
+        # Sized to the worst-case blend buffer (max_model_len + max_model_len/P
+        # + 1) matching gpu_connector.py:865-875's PCP-aware sizing, so the
+        # first request finds the buffer already large enough and skips the
+        # grow path. Gate via SAGE_DISABLE_PREWARM=1.
+        if _first_call:
+            try:
+                import os as _os_pw
+                if (
+                    _os_pw.environ.get("SAGE_DISABLE_PREWARM", "0") != "1"
+                    and getattr(self, "blender", None) is not None
+                    and getattr(self.blender, "gpu_connector", None) is not None
+                    and getattr(
+                        self.blender.gpu_connector, "use_gpu", False
+                    )
+                ):
+                    kv_list = list(self.kv_caches.values())
+                    max_model_len = int(
+                        self._vllm_config.model_config.max_model_len
+                    )
+                    pcp_world = max(1, int(
+                        self._vllm_config.parallel_config.prefill_context_parallel_size
+                    ))
+                    worst_case_tokens = (
+                        max_model_len + max_model_len // pcp_world + 1
+                    )
+                    self.blender.gpu_connector._lazy_initialize_buffer(
+                        kv_list, required_tokens=worst_case_tokens,
+                    )
+                    logger.info(
+                        "[SAGE_PREWARM] gpu_buffer_allocator + PagedRopeInplace "
+                        "pre-initialized on this rank "
+                        "(worst_case_tokens=%d, max_model_len=%d, pcp_world=%d)",
+                        worst_case_tokens, max_model_len, pcp_world,
+                    )
+            except Exception as _pw_err:
+                logger.warning(
+                    "[SAGE_PREWARM] pre-warm skipped (will fall back to lazy "
+                    "init on first request): %s",
+                    _pw_err,
+                )
 
     ####################
     # Worker side APIs
@@ -2783,6 +3287,12 @@ class LMCacheConnectorV1Impl:
         self._build_kv_layer_groups()
         self._manager.post_init()
 
+        # NOTE: vLLM's LMCacheConnectorV1 wrapper does NOT forward
+        # register_kv_caches to this adapter — KV caches are actually
+        # bound via _init_kv_caches_from_forward_context (called from
+        # start_load_kv on the first forward). The SAGE pre-warm lives
+        # in that method instead.
+
     @_lmcache_nvtx_annotate
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Start loading the KV cache from the connector buffer to vLLM's
@@ -2796,6 +3306,22 @@ class LMCacheConnectorV1Impl:
             The number of elements in kv_caches and layer_names should be
             the same.
         """
+        import time as _t
+        _step_t0 = _t.perf_counter()
+        _last_step_t = getattr(self, "_sage_last_step_t", None)
+        if _last_step_t is not None:
+            _delta = _step_t0 - _last_step_t
+            try:
+                _scheduled_tokens = sum(
+                    getattr(self._parent._get_connector_metadata(), "num_tokens_to_compute_by_req", {}).values()
+                ) if hasattr(self._parent._get_connector_metadata(), "num_tokens_to_compute_by_req") else 0
+            except Exception:
+                _scheduled_tokens = 0
+            logger.info(
+                f"[SAGE_STEP_TIMING] step_gap={_delta*1000:.1f}ms "
+                f"layer={self.current_layer}"
+            )
+        self._sage_last_step_t = _step_t0
         self.current_layer = 0
 
         if len(self.kv_caches) == 0:
@@ -2807,6 +3333,10 @@ class LMCacheConnectorV1Impl:
 
         metadata = self._parent._get_connector_metadata()
         assert isinstance(metadata, LMCacheConnectorMetadata)
+        # A live session can replace its old worker metadata in this step.
+        # Reset BEFORE executing its new repair, not afterward in get_finished.
+        for req_id in metadata.metadata_reset_req_ids:
+            self._cleanup_sage_incremental_state(req_id)
 
         assert len(self.kv_caches) > 0
         kvcaches = list(self.kv_caches.values())
@@ -2839,6 +3369,12 @@ class LMCacheConnectorV1Impl:
             logger.debug("In connector.start_load_kv, but the attn_metadata is None")
             return
         self.layerwise_retrievers = []
+        # SAGE idle-hook skip: True when this step has NO layerwise loading in
+        # flight (no pipelined retrievers) -> the per-layer wait/save hooks are
+        # provably no-ops and the attention wrapper may skip them entirely
+        # (see kv_transfer_utils.maybe_transfer_kv_layer, SAGE_SKIP_IDLE_HOOKS).
+        # Set False at the single retriever-append site below.
+        self.sage_layerwise_idle = True
 
         last_idx = -1
         for idx, request in enumerate(metadata.requests):
@@ -2852,7 +3388,52 @@ class LMCacheConnectorV1Impl:
 
             tokens = request.token_ids
             slot_mapping = request.slot_mapping.to(self.device)
-            assert len(tokens) == len(slot_mapping), f"tokens={len(tokens)}, slot_mapping={len(slot_mapping)}"
+            if os.environ.get("SAGE_PCP_DBG", "0") == "1":
+                try:
+                    _bt = _extract_block_table_from_attn_metadata(attn_metadata)
+                    _single = attn_metadata
+                    if isinstance(attn_metadata, dict):
+                        _single = next(iter(attn_metadata.values()), None)
+                    elif isinstance(attn_metadata, list):
+                        for _d in attn_metadata:
+                            if isinstance(_d, dict) and _d:
+                                _single = next(iter(_d.values()), None)
+                                break
+                    _seqlens = getattr(_single, "seq_lens", None)
+                    _abids = getattr(request, "allocated_block_ids", None)
+                    logger.warning(
+                        "[SAGE_PCP_KVDBG] req=%s tokens=%d slot_mapping=%d "
+                        "tracker_blocks=%s attn_block_table_shape=%s seq_lens=%s",
+                        request.req_id, len(tokens), len(slot_mapping),
+                        (len(_abids) if _abids is not None else None),
+                        (tuple(_bt.shape) if _bt is not None else None),
+                        (_seqlens.tolist() if hasattr(_seqlens, "tolist") else _seqlens),
+                    )
+                except Exception as _e:
+                    logger.warning("[SAGE_PCP_KVDBG] diag failed: %s", _e)
+            # Under PCP the KV is interleaved 1/P per rank, so slot_mapping
+            # only addresses this rank's ~N/P owned positions while tokens is
+            # the full parent length. The blend's gather/scatter
+            # (batched_from_gpu_to_buffer) reconstructs the full-N KV from all
+            # ranks' shards. Only enforce strict equality when not under PCP.
+            _pcp_ws = 1
+            try:
+                from vllm.distributed.parallel_state import get_pcp_group
+                _pg = get_pcp_group()
+                if _pg is not None:
+                    _pcp_ws = _pg.world_size
+            except Exception:
+                _pcp_ws = 1
+            if _pcp_ws <= 1:
+                assert len(tokens) == len(slot_mapping), f"tokens={len(tokens)}, slot_mapping={len(slot_mapping)}"
+            else:
+                _owned = len(tokens) // _pcp_ws + (
+                    1 if (_pg.rank_in_group < len(tokens) % _pcp_ws) else 0
+                )
+                assert len(slot_mapping) >= _owned, (
+                    f"PCP slot_mapping too short: tokens={len(tokens)}, "
+                    f"owned={_owned}, slot_mapping={len(slot_mapping)}"
+                )
 
             # Keep mask on GPU when blending is enabled to avoid CPU->GPU copies
             # and satisfy strict device checks in blender.process_qkv.
@@ -2965,7 +3546,18 @@ class LMCacheConnectorV1Impl:
                                         _partial_done - 1, _partial_done,
                                         len(kvcaches) - 1,
                                     )
-                            if not _already_adj:
+                            # PCP probe: optionally skip the RoPE prepass +
+                            # virtual->contiguous remap. Under PCP the prepass
+                            # is not yet interleave-aware; this gate lets us
+                            # isolate whether the gathered KV is already at the
+                            # contiguous slots (only RoPE missing) vs. at the
+                            # virtual slots (needs source remap).
+                            _pcp_skip_prepass = (
+                                os.environ.get(
+                                    "SAGE_PCP_SKIP_ROPE_PREPASS", "0"
+                                ) == "1"
+                            )
+                            if not _already_adj and not _pcp_skip_prepass:
                                 self._run_rope_prepass_and_remap(
                                     request.req_id,
                                     chunk_boundaries=_chunk_bounds,
@@ -3806,22 +4398,40 @@ class LMCacheConnectorV1Impl:
                                 request, "sage_chunk_boundaries", None
                             )
 
-                            # For SAGE zero-copy requests, all prompt KV is already in GPU memory.
-                            # Build a recompute candidate mask for blending:
-                            # - default: all True
-                            # - optimization: exclude first chunk (it has no left context,
-                            #   so its standalone prefill KV is already correct for causal LMs).
-                            sage_token_mask = torch.ones(
-                                lmcache_cached_tokens, dtype=torch.bool, device=self.device
+                            # For SAGE zero-copy requests, all prompt KV is
+                            # already in GPU memory. Deferred streaming repair
+                            # supplies accumulated absolute candidate ranges;
+                            # legacy requests keep the first-chunk exclusion.
+                            repair_ranges = getattr(
+                                request, "sage_repair_ranges", None
                             )
-                            if (
-                                chunk_boundaries is not None
-                                and len(chunk_boundaries) > 1
-                                and chunk_boundaries[0] == 0
-                            ):
-                                first_chunk_end = chunk_boundaries[1]
-                                if 0 < first_chunk_end <= lmcache_cached_tokens:
-                                    sage_token_mask[:first_chunk_end] = False
+                            if repair_ranges is not None:
+                                sage_token_mask = torch.zeros(
+                                    lmcache_cached_tokens,
+                                    dtype=torch.bool,
+                                    device=self.device,
+                                )
+                                for range_start, range_end in repair_ranges:
+                                    start = max(0, int(range_start))
+                                    end = min(
+                                        lmcache_cached_tokens, int(range_end)
+                                    )
+                                    if start < end:
+                                        sage_token_mask[start:end] = True
+                            else:
+                                sage_token_mask = torch.ones(
+                                    lmcache_cached_tokens,
+                                    dtype=torch.bool,
+                                    device=self.device,
+                                )
+                                if (
+                                    chunk_boundaries is not None
+                                    and len(chunk_boundaries) > 1
+                                    and chunk_boundaries[0] == 0
+                                ):
+                                    first_chunk_end = chunk_boundaries[1]
+                                    if 0 < first_chunk_end <= lmcache_cached_tokens:
+                                        sage_token_mask[:first_chunk_end] = False
 
                             blend_tokens = torch.tensor(
                                 tokens[:lmcache_cached_tokens],
@@ -4081,9 +4691,16 @@ class LMCacheConnectorV1Impl:
                                         # so the blender's recompute uses
                                         # correct vision embeddings and 3D
                                         # positional encoding.
-                                        _mm_set = self._stash_mm_for_blender(
-                                            request, blend_tokens,
-                                        )
+                                        # A zero-length query is an
+                                        # ingestion-only streaming commit.
+                                        # Defer both full multimodal assembly
+                                        # and Magnet repair until the final
+                                        # question arrives.
+                                        _mm_set = False
+                                        if request.query_token_count > 0:
+                                            _mm_set = self._stash_mm_for_blender(
+                                                request, blend_tokens,
+                                            )
                                         try:
                                             self._run_magnet_pre_ttft(
                                                 req_id=request.req_id,
@@ -4155,6 +4772,22 @@ class LMCacheConnectorV1Impl:
                                     self._assert_rope_adjusted(
                                         request.req_id, "sync_cacheblend",
                                     )
+                                    # SAGE_BLEND_HOST_TIMING: localize the
+                                    # 3.6s engine↔worker gap inside the
+                                    # ctx_in window. ctx_in (from
+                                    # SAGE_EM_BREAKDOWN) covers entry to
+                                    # exit of this start_load_kv method;
+                                    # blend_from_gpu's GPU work is ~8s
+                                    # (BLEND_PHASE_TIMING). The 3.6s
+                                    # remainder lives in pre_blend (setup
+                                    # before blend_from_gpu) and
+                                    # post_blend (cleanup after).
+                                    import time as _bht_t
+                                    _bht_enabled = os.environ.get(
+                                        "SAGE_BLEND_HOST_TIMING", "0"
+                                    ) == "1"
+                                    if _bht_enabled:
+                                        _bht_t_path_log = _bht_t.perf_counter()
                                     # Multimodal recompute: stash mm
                                     # embeddings on the model so the
                                     # blender's compute_layer can pass
@@ -4164,6 +4797,8 @@ class LMCacheConnectorV1Impl:
                                     _mm_set = self._stash_mm_for_blender(
                                         request, blend_tokens,
                                     )
+                                    if _bht_enabled:
+                                        _bht_t_post_stash = _bht_t.perf_counter()
                                     try:
                                         self.blender.blend_from_gpu(
                                             blend_tokens,
@@ -4179,6 +4814,42 @@ class LMCacheConnectorV1Impl:
                                     finally:
                                         if _mm_set:
                                             self._unstash_mm_for_blender()
+                                    if _bht_enabled:
+                                        _bht_t_post_blend = _bht_t.perf_counter()
+                                        _bht_pre_blend_step_t0 = (
+                                            self._sage_last_step_t
+                                        )
+                                        _pre_path_ms = (
+                                            _bht_t_path_log
+                                            - _bht_pre_blend_step_t0
+                                        ) * 1000
+                                        _stash_ms = (
+                                            _bht_t_post_stash
+                                            - _bht_t_path_log
+                                        ) * 1000
+                                        _blend_ms = (
+                                            _bht_t_post_blend
+                                            - _bht_t_post_stash
+                                        ) * 1000
+                                        # post_blend_ms inferred from
+                                        # ctx_in once start_load_kv returns
+                                        # — record post-blend timestamp
+                                        # for later derivation.
+                                        self._sage_last_blend_end_t = (
+                                            _bht_t_post_blend
+                                        )
+                                        logger.warning(
+                                            "[SAGE_BLEND_HOST_TIMING] "
+                                            "request=%s "
+                                            "pre_path=%.1fms (entry→EXEC log) "
+                                            "stash=%.1fms (_stash_mm_for_blender) "
+                                            "blend=%.1fms (blend_from_gpu wall, "
+                                            "includes ~8s GPU work)",
+                                            request.req_id,
+                                            _pre_path_ms,
+                                            _stash_ms,
+                                            _blend_ms,
+                                        )
                                     self._sage_incremental_completed_requests.add(
                                         request.req_id
                                     )
@@ -4232,7 +4903,17 @@ class LMCacheConnectorV1Impl:
                     next(layerwise_retriever)
                     next(layerwise_retriever)
                     self.layerwise_retrievers.append(layerwise_retriever)
-            else:
+                    self.sage_layerwise_idle = False  # hooks needed this step
+            elif not getattr(request, "sage_blocks_transferred", False):
+                # SAGE GPU-direct (zero-copy) requests have their chunk KV copied
+                # block-to-block into this parent's GPU blocks and are NEVER
+                # written to CPU/storage. A degenerate single-chunk parent
+                # (total_chunks=1, chunk_boundaries=[0]) takes no blend branch
+                # above, so without this guard it falls through to a storage
+                # retrieve of tokens that exist in no backend -> batched_get
+                # returns None -> AssertionError. The KV is already resident, so
+                # there is nothing to load; only non-GPU-direct external hits
+                # (normal LMCache prefix reuse) take the retrieve path.
                 ret_token_mask = self.lmcache_engine.retrieve(
                     tokens[:lmcache_cached_tokens],
                     token_mask[:lmcache_cached_tokens],
@@ -4276,14 +4957,42 @@ class LMCacheConnectorV1Impl:
             )
             self._stats_monitor.update_interval_prompt_tokens(len(tokens))
 
+        # SAGE_BLEND_HOST_TIMING (post-blend): emit at start_load_kv exit
+        # so we can compute post-blend host overhead. Only fires when the
+        # earlier _sage_last_blend_end_t was set in this call's
+        # sync_cacheblend block.
+        try:
+            if os.environ.get("SAGE_BLEND_HOST_TIMING", "0") == "1":
+                _bht_end_t = getattr(
+                    self, "_sage_last_blend_end_t", None,
+                )
+                if _bht_end_t is not None:
+                    import time as _bht_t
+                    _post_blend_ms = (
+                        _bht_t.perf_counter() - _bht_end_t
+                    ) * 1000
+                    logger.warning(
+                        "[SAGE_BLEND_HOST_TIMING] post_blend=%.1fms "
+                        "(blend_from_gpu return → start_load_kv exit, "
+                        "stats_monitor updates + cleanup)",
+                        _post_blend_ms,
+                    )
+                    self._sage_last_blend_end_t = None
+        except Exception:
+            pass
+
     def cache_prompt_embeddings(self, scheduler_output, embeddings,
                                positions=None):
         """Cache prompt embeddings and M-RoPE positions for multimodal
         fused injection. ~160MB for 23K visual tokens."""
+        import time as _t
+        _t0 = _t.perf_counter()
         if not hasattr(self, "_cached_prompt_embeds"):
             self._cached_prompt_embeds: dict[str, torch.Tensor] = {}
         if not hasattr(self, "_cached_prompt_positions"):
             self._cached_prompt_positions: dict[str, torch.Tensor] = {}
+        _n_clones = 0
+        _bytes_cloned = 0
         for req in scheduler_output.scheduled_new_reqs:
             num_tokens = scheduler_output.num_scheduled_tokens.get(
                 req.req_id, 0
@@ -4292,6 +5001,8 @@ class LMCacheConnectorV1Impl:
                 self._cached_prompt_embeds[req.req_id] = (
                     embeddings[:num_tokens].detach().clone()
                 )
+                _n_clones += 1
+                _bytes_cloned += embeddings[:num_tokens].numel() * embeddings.element_size()
                 if positions is not None:
                     if positions.dim() == 2:
                         self._cached_prompt_positions[req.req_id] = (
@@ -4301,6 +5012,13 @@ class LMCacheConnectorV1Impl:
                         self._cached_prompt_positions[req.req_id] = (
                             positions[:num_tokens].detach().clone()
                         )
+        if _n_clones > 0:
+            logger.info(
+                f"[SAGE_TIMING] cache_prompt_embeddings: "
+                f"n_clones={_n_clones} bytes={_bytes_cloned/1e6:.0f}MB "
+                f"elapsed={(_t.perf_counter()-_t0)*1000:.1f}ms "
+                f"total_cached_reqs={len(self._cached_prompt_embeds)}"
+            )
 
     def inject_fused_recompute_tokens(
         self,
@@ -5611,7 +6329,9 @@ class LMCacheConnectorV1Impl:
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
-        for req_id in finished_req_ids:
+        metadata = getattr(self._parent, '_connector_metadata', None)
+        reset_only = set(getattr(metadata, 'metadata_reset_req_ids', ()))
+        for req_id in finished_req_ids - reset_only:
             self._cleanup_sage_incremental_state(req_id)
         return None, None
 
@@ -5853,6 +6573,17 @@ class LMCacheConnectorV1Impl:
 
         self.load_specs[request.request_id].can_load = True
 
+    def _reset_finished_request_tracking(self, scheduler_output):
+        # Native input append can retire old WORKER metadata and reintroduce
+        # the same live request in one step. update_state_after_alloc has
+        # already installed its current scheduler reference; do not erase it.
+        reintroduced = {request.req_id for request in scheduler_output.scheduled_new_reqs}
+        for finished_req_id in scheduler_output.finished_req_ids:
+            self._request_trackers.pop(finished_req_id, None)
+            if finished_req_id not in reintroduced:
+                self._unfinished_requests.pop(finished_req_id, None)
+            self._cleanup_sage_incremental_state(finished_req_id)
+
     @_lmcache_nvtx_annotate
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -5870,11 +6601,10 @@ class LMCacheConnectorV1Impl:
         force_skip_save = self.kv_role == "kv_consumer" or self.force_skip_save
 
         meta = LMCacheConnectorMetadata()
+        meta.metadata_reset_req_ids = sorted(scheduler_output.finished_req_ids & {
+            request.req_id for request in scheduler_output.scheduled_new_reqs})
 
-        for finished_req_id in scheduler_output.finished_req_ids:
-            self._request_trackers.pop(finished_req_id, None)
-            self._unfinished_requests.pop(finished_req_id, None)
-            self._cleanup_sage_incremental_state(finished_req_id)
+        self._reset_finished_request_tracking(scheduler_output)
 
         # We should load KV for:
         # 1. new requests
@@ -5987,6 +6717,9 @@ class LMCacheConnectorV1Impl:
                     req_meta.query_token_count = getattr(
                         request, "query_token_count", 0
                     )
+                    req_meta.sage_repair_ranges = getattr(
+                        request, "sage_repair_ranges", None
+                    )
                     logger.info(
                         f"[SAGE_ZERO_COPY] Request {request.req_id} marked for GPU-direct blending, "
                         f"chunk_boundaries={req_meta.sage_chunk_boundaries}"
@@ -6067,6 +6800,9 @@ class LMCacheConnectorV1Impl:
                         req_meta.sage_chunk_boundaries = getattr(
                             vllm_request, "sage_chunk_boundaries", None
                         )
+                        req_meta.sage_repair_ranges = getattr(
+                            vllm_request, "sage_repair_ranges", None
+                        )
                     meta.add_request(req_meta)
             return meta
 
@@ -6127,9 +6863,20 @@ class LMCacheConnectorV1Impl:
                     f"This might be due to an unsupported vLLM version."
                 )
             if preempted:
-                assert load_spec is not None, (
-                    f"Request {req_id} is preempted but was not given a load spec"
-                )
+                if load_spec is None:
+                    # SAGE/ENABLE_SAGE skips the CPU KV store, so a preempted
+                    # request has nothing to reload from LMCache. vLLM has
+                    # already reset num_computed_tokens (to 0, or to whatever
+                    # its native prefix cache re-matched). Synthesize a no-load
+                    # spec keyed to that so the consistency check below holds
+                    # and the request simply recomputes from scratch.
+                    load_spec = LoadSpec(
+                        vllm_cached_tokens=request.num_computed_tokens,
+                        lmcache_cached_tokens=0,
+                        can_load=False,
+                    )
+                    vllm_cached_tokens = load_spec.vllm_cached_tokens
+                    lmcache_cached_tokens = 0
                 # num_computed_tokens should be reset to 0 during preemption
                 # and then set to the number of already cached tokens (maxxing
                 # prefix caching and lmcache)
@@ -6174,6 +6921,9 @@ class LMCacheConnectorV1Impl:
                     req_meta.sage_blocks_transferred = True
                     req_meta.sage_chunk_boundaries = getattr(
                         request, "sage_chunk_boundaries", None
+                    )
+                    req_meta.sage_repair_ranges = getattr(
+                        request, "sage_repair_ranges", None
                     )
                 meta.add_request(req_meta)
 
