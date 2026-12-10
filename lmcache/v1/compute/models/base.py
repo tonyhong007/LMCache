@@ -194,7 +194,7 @@ class LMCBaseModel(nn.Module, ABC):
 
         Read-only: writes no KV and mutates no per-request state — it only
         materializes the layer-0 query/key vectors used to place smart
-        partition cuts. Mirrors the L0 forward in ``sage_process_layer``.
+        partition cuts for the shared repair machinery.
         """
         layer = self.vllm_model.model.layers[0]
         hidden = self.embed_tokens_mm_aware(token_ids)
@@ -1070,6 +1070,26 @@ class LMCBaseModel(nn.Module, ABC):
 
             yield
 
+    def _magnet_query_positions(self, start: int, count: int, device):
+        """Use the same positional coordinates as the cached context keys.
+
+        A multimodal prompt's token offsets are not its M-RoPE coordinates.
+        The adapter stashes canonical full-prompt positions for both scoring
+        and repair, and releases them at the end of the request's repair pass.
+        """
+        if start < 0 or count <= 0:
+            raise ValueError("Invalid Magnet query token range")
+        positions = getattr(self.vllm_model, "_lmcache_mrope_positions", None)
+        if positions is not None:
+            if (positions.ndim != 2 or positions.shape[0] != 3
+                    or positions.shape[1] < start + count):
+                raise ValueError("Multimodal positions do not cover Magnet query")
+            return positions[:, start:start + count].to(
+                device=device, dtype=torch.int64).contiguous()
+        if getattr(self.vllm_model, "_lmcache_blender_mm_embeds", None) is not None:
+            raise ValueError("Multimodal Magnet scoring requires canonical positions")
+        return torch.arange(start, start + count, device=device, dtype=torch.int64)
+
     def magnet_query_only_score(
         self,
         query_token_ids: "torch.Tensor",
@@ -1099,16 +1119,11 @@ class LMCBaseModel(nn.Module, ABC):
         layers = self.vllm_model.model.layers
         L = len(layers)
 
+        q_positions = self._magnet_query_positions(query_position_start, Q_s, device)
+
         # Embed query tokens.
         hidden_states = self.vllm_model.embed_input_ids(query_token_ids.cuda())
         residual = None
-
-        # Query positions: context_len .. context_len + Q_s - 1
-        q_positions = torch.arange(
-            query_position_start,
-            query_position_start + Q_s,
-            device=device, dtype=torch.int64,
-        )
 
         # Head config (constant across all layers).
         vimpl0 = self.vllm_attn_layers[0]

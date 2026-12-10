@@ -341,6 +341,7 @@ class LMCBlender:
                 )
                 if (
                     _slice_at_check
+                    and not self.metadata.magnet_slice_first_layer
                     and layer_id not in self.common_metadata.check_layers
                 ):
                     return q, k, v, residual, attn_output, attn_metadata
@@ -378,6 +379,13 @@ class LMCBlender:
                     top_indices, skip_dense_mask=not _mag_use_sdpa,
                 )
                 self._last_imp_indices = top_indices.detach().clone()
+            elif attn_output is None:
+                # Already sliced at an earlier layer (budgeted repair slices
+                # cut at layer 0, or SAGE_MAGNET_SLICE_AT_CHECK_LAYER=0), so
+                # q has M rows. A check layer reaching here deferred its
+                # output allocation to the slice step above, which does not
+                # run again; compute_layer resets attn_output every layer.
+                attn_output = torch.empty_like(q)
             # Write blended K, V back at every layer for selected tokens.
             old_k[self.metadata.imp_indices] = k
             old_v[self.metadata.imp_indices] = v

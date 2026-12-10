@@ -39,6 +39,10 @@ class LMCBlendMetadata:
     # instead of scoring. process_qkv slices + writes back at every layer
     # without running the magnet scorer.
     magnet_preselected_indices: Optional[torch.Tensor] = None
+    # Budgeted repair slices only: slice the pre-selected tokens at the
+    # first layer instead of the check layer, so every slice does not redo
+    # a full-context forward of the pre-check layers.
+    magnet_slice_first_layer: bool = False
 
     def clean(self):
         self.imp_indices = None
@@ -49,3 +53,4 @@ class LMCBlendMetadata:
         self.suffix_len = 0
         self.include_suffix = False
         self.magnet_preselected_indices = None
+        self.magnet_slice_first_layer = False

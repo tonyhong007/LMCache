@@ -62,7 +62,7 @@ try:
     import lmcache.c_ops as lmc_ops
 except ImportError:
     lmc_ops = None
-from lmcache.v1.config_base import validate_and_set_config_value
+from lmcache.v1.config_base import _to_bool, validate_and_set_config_value
 from lmcache.v1.manager import LMCacheManager
 
 if TYPE_CHECKING:
@@ -97,6 +97,11 @@ def _emit_magnet_selection_event(event: dict) -> None:
             f.write(_json.dumps(event) + "\n")
     except Exception:
         pass
+
+
+def _force_skip_save_from_environment() -> bool:
+    """Use LMCache's Boolean spelling rules, not Python string truthiness."""
+    return _to_bool(os.environ.get("LMCACHE_FORCE_SKIP_SAVE", False))
 
 
 def _normalize_ratio(value: float) -> float:
@@ -320,6 +325,12 @@ class ReqMeta:
     # under SAGE zero-copy when chunks contribute partial-last-block extras).
     allocated_block_ids: Optional[torch.Tensor] = None
 
+    # Explicit repair input travels to every worker, including TP ranks.
+    mm_features: Optional[list] = None
+    original_prompt_token_ids: Optional[list[int]] = None
+    sage_mrope_positions: Optional[list[list[int]]] = None
+    sage_native_handoff: bool = False
+
     # Whether is last prefill or not
     is_last_prefill: bool = False
 
@@ -340,6 +351,10 @@ class ReqMeta:
     query_token_count: int = 0
     # Absolute [start, end) prompt-token ranges eligible for deferred repair.
     sage_repair_ranges: Optional[list[tuple[int, int]]] = None
+    # Opt-in budgeted repair (SAGE_REPAIR_CHUNK_TOKENS): this step's
+    # (anchor_start, anchor_end, final, scheduler_anchor_count). None keeps
+    # the single-step repair.
+    sage_repair_slice: Optional[tuple[int, int, bool, int]] = None
     # Number of emitted output tokens observed by scheduler for this request.
     # Used to detect pre-TTFT step (num_output_tokens <= 0).
     num_output_tokens: int = 0
@@ -512,9 +527,6 @@ class SageMethod(str, Enum):
 
 class LMCacheConnectorV1Impl:
     # Shared across all adapter instances in the same process (WORKER + SCHEDULER).
-    # Used to propagate early_blend_done from sage_process_layer (WORKER adapter)
-    # to the blend_from_gpu check (SCHEDULER adapter).
-    _shared_early_blend_done: dict[str, bool] = {}
     # parent_request_id -> list[MultiModalFeatureSpec]. Class-level so
     # the scheduler-side instance (where update_state_after_alloc runs)
     # and the worker-side instance (where _stash_mm_for_blender reads)
@@ -522,6 +534,7 @@ class LMCacheConnectorV1Impl:
     # are non-empty (parents assembled from SAGE chunks have merged
     # mm_features).
     _shared_mm_features_by_parent: dict[str, list] = {}
+    _shared_mm_prompt_tokens: dict[str, list[int]] = {}
 
     def __init__(
         self,
@@ -534,6 +547,7 @@ class LMCacheConnectorV1Impl:
         self._role = role
         self.device = vllm_config.device_config.device
         self.kv_role = vllm_config.kv_transfer_config.kv_role
+        self._native_cp_interleave_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
         self.worker_count = vllm_config.parallel_config.tensor_parallel_size
 
         # Load and configure LMCache config
@@ -732,7 +746,7 @@ class LMCacheConnectorV1Impl:
         )
         self.current_layer = 0
 
-        self.force_skip_save = bool(os.environ.get("LMCACHE_FORCE_SKIP_SAVE", False))
+        self.force_skip_save = _force_skip_save_from_environment()
         self._requests_priority: dict[str, int] = {}
         self._invalid_block_ids: set[int] = set()
 
@@ -927,6 +941,26 @@ class LMCacheConnectorV1Impl:
         )
         return should_continue
 
+    def _sched_side_magnet_decode_done(self, req_id: str, request: Any) -> bool:
+        """Scheduler-side: has a Magnet-blended request finished its scheduler-driven repair?
+
+        Magnet (MagnetIncrementalBlendStrategy) repairs entirely before the first output token;
+        any decode-time recompute (dynamic discovery) runs through worker hooks, never through
+        scheduler-triggered blend passes. The worker-side adapter marks the request completed,
+        but this scheduler-side instance never learns that, so without this check every decode
+        step rebuilt a LoadSpec + full-prompt ReqMeta (token ids + slot mapping) and shipped it
+        to all workers (~7 ms/step at 126K context, TP=2). Once the request has produced an
+        output token, stop. SAGE_MAGNET_SCHED_DECODE_META=1 restores the old behaviour.
+        """
+        if os.environ.get("SAGE_MAGNET_SCHED_DECODE_META", "0") == "1":
+            return False
+        if not isinstance(self._incremental_blend_strategy, MagnetIncrementalBlendStrategy):
+            return False
+        if request is None or not getattr(request, "output_token_ids", None):
+            return False
+        self._sage_incremental_completed_requests.add(req_id)
+        return True
+
     def _cleanup_sage_incremental_state(self, req_id: str) -> None:
         state = self._sage_incremental_states.pop(req_id, None)
         # Env-gated decode-time profile summary — logged here so we emit
@@ -954,7 +988,6 @@ class LMCacheConnectorV1Impl:
             )
         self._sage_pending_blend_launch_t0.pop(req_id, None)
         self._sage_cached_prompt_inputs.pop(req_id, None)
-        LMCacheConnectorV1Impl._shared_early_blend_done.pop(req_id, None)
         self._sage_rope_adjusted_requests.discard(req_id)
         self._sage_incremental_completed_requests.discard(req_id)
         self._fused_inject_pending.pop(req_id, None)
@@ -1057,6 +1090,21 @@ class LMCacheConnectorV1Impl:
 
         return torch.from_numpy(result_np).to(device=device, dtype=torch.int64)
 
+    @staticmethod
+    def _repair_token_ids(request, count):
+        """Model inputs are original IDs, never multimodal cache-key hashes."""
+        original = getattr(request, "original_prompt_token_ids", None)
+        if original is None:
+            original = LMCacheConnectorV1Impl._shared_mm_prompt_tokens.get(
+                request.req_id)
+        if original is not None:
+            if len(original) < count:
+                raise ValueError("Original prompt is shorter than repair input")
+            return original[:count]
+        if getattr(request, "mm_features", None):
+            raise ValueError("Multimodal repair requires original prompt tokens")
+        return request.token_ids[:count]
+
     def _stash_mm_for_blender(self, request, blend_tokens) -> bool:
         """Stash multimodal embeddings on the model so the blender's
         compute_layer can pass them to embed_input_ids.
@@ -1074,8 +1122,8 @@ class LMCacheConnectorV1Impl:
         the blend completes.
         """
         mm_features = getattr(request, "mm_features", None)
-        # ReqMeta doesn't carry mm_features. Look it up from the
-        # class-level shared store populated by update_state_after_alloc.
+        # Older callers may use the process-local store; native requests
+        # carry their repair metadata to every worker in ReqMeta.
         if not mm_features:
             mm_features = (
                 LMCacheConnectorV1Impl._shared_mm_features_by_parent.get(
@@ -1147,28 +1195,34 @@ class LMCacheConnectorV1Impl:
         emb_sources = []  # raw (potentially full-channel) source tensors
         for i, feat in enumerate(feats):
             data = feat.data
-            if i < len(captured):
-                src = captured[i]
-            elif "video_embeds" in data:
+            # Explicit feature identity takes precedence over global capture
+            # order, which may include another request or profiling inputs.
+            if "video_embeds" in data:
                 src = data["video_embeds"].data
             elif "image_embeds" in data:
                 src = data["image_embeds"].data
+            elif i < len(captured):
+                src = captured[i]
             else:
                 # No precomputed embeds and nothing captured. Caller must
                 # pre-encode and broadcast corrected mm_features OR enable
                 # the inline-encoder capture path (VLLMModelTracker
                 # wrapper) before blender runs.
                 return False
+            expected = feat.mm_position.get_num_embeds
+            if src.ndim != 2 or src.shape[0] != expected:
+                raise ValueError(f'Multimodal repair embedding mismatch for {feat.identifier}: '
+                                 f'expected {expected} rows, got {tuple(src.shape)}')
             if src.is_cuda:
                 src = src.cpu()
             emb_sources.append(src)
             pos = feat.mm_position
-            if pos.is_embed is not None:
-                local_mask = pos.is_embed.to(blend_tokens.device)
-                end = min(pos.offset + pos.length, N)
-                seg_len = end - pos.offset
-                if seg_len > 0:
-                    is_mm[pos.offset : end] |= local_mask[:seg_len]
+            local_mask = (pos.is_embed.to(blend_tokens.device) if pos.is_embed is not None
+                          else _torch.ones(pos.length, dtype=_torch.bool, device=blend_tokens.device))
+            end = min(pos.offset + pos.length, N)
+            seg_len = end - pos.offset
+            if seg_len > 0:
+                is_mm[pos.offset : end] |= local_mask[:seg_len]
         if not emb_sources:
             return False
         if _stt_enabled:
@@ -1247,7 +1301,13 @@ class LMCacheConnectorV1Impl:
         precomp = getattr(
             LMCacheConnectorV1Impl, "_shared_mrope_positions", {},
         ).get(getattr(request, "req_id", None))
+        explicit = getattr(request, 'sage_mrope_positions', None)
+        if explicit is not None:
+            precomp = _torch.tensor(explicit, dtype=_torch.long)
         if precomp is not None:
+            if precomp.shape[0] != 3 or precomp.shape[1] < N:
+                raise ValueError('Explicit parent positions do not cover repair tokens')
+            precomp = precomp[:, :N]
             model._lmcache_mrope_positions = precomp.to(
                 blend_tokens.device,
             )
@@ -1263,21 +1323,21 @@ class LMCacheConnectorV1Impl:
             ):
                 try:
                     mrope_pos, _delta = outer.get_mrope_input_positions(
-                        blend_tokens.cpu().tolist(),
+                        (getattr(request, 'original_prompt_token_ids', None)
+                         or LMCacheConnectorV1Impl._shared_mm_prompt_tokens.get(
+                            getattr(request, "req_id", None), blend_tokens.cpu().tolist())),
                         feats,
                     )
-                    model._lmcache_mrope_positions = mrope_pos
+                    if mrope_pos.shape[-1] < N:
+                        raise ValueError('Original multimodal positions do not cover repair tokens')
+                    model._lmcache_mrope_positions = mrope_pos[:, :N].contiguous()
                     logger.info(
                         "[SAGE_MM_BLENDER] stashed mrope_positions: "
                         "shape=%s",
                         tuple(mrope_pos.shape),
                     )
                 except Exception as e:
-                    logger.warning(
-                        "[SAGE_MM_BLENDER] mrope_positions computation "
-                        "failed: %s: %s — falling back to 1D arange",
-                        type(e).__name__, e,
-                    )
+                    raise ValueError('Cannot reconstruct multimodal repair positions from original input') from e
         logger.info(
             "[SAGE_MM_BLENDER] stashed mm embeds: shape=%s is_mm_count=%d "
             "for request=%s",
@@ -1371,6 +1431,8 @@ class LMCacheConnectorV1Impl:
         kvcaches: list,
         layer_range: tuple[int, int] | None = None,
         rope_only: bool = False,
+        native_handoff: bool = False,
+        canonical_positions: bool = False,
     ) -> None:
         """RoPE correction + virtual→contiguous KV remap.
 
@@ -1416,48 +1478,38 @@ class LMCacheConnectorV1Impl:
         except Exception:
             _pcp_ws, _pcp_rank = 1, 0
 
-        if _pcp_ws > 1:
-            if os.environ.get("SAGE_PCP_DBG", "0") == "1" and _pcp_rank == 0:
-                _abt = rope_block_table.detach().cpu().tolist()
-                _sm = slot_mapping.detach().cpu().tolist()
-                logger.warning(
-                    "[SAGE_PCP_LAYOUT] N=%d P=%d R=%d slot_mapping_len=%d "
-                    "block_table_len=%d block_table[:8]=%s block_table[-4:]=%s "
-                    "slot_mapping[:20]=%s chunk_boundaries=%s",
-                    num_tokens, _pcp_ws, _pcp_rank, len(_sm), len(_abt),
-                    _abt[:8], _abt[-4:], _sm[:20], list(chunk_boundaries),
-                )
-            owned_pos = torch.arange(
-                _pcp_rank, num_tokens, _pcp_ws,
-                device=slot_mapping.device, dtype=torch.int64,
-            )
-            L_R = int(owned_pos.numel())
-            owned_slots = slot_mapping[:L_R].to(
-                device=slot_mapping.device, dtype=torch.int64,
-            ).contiguous()
+        if _pcp_ws > 1 and native_handoff:
+            if rope_only:
+                raise ValueError("Native PCP requires atomic staged remap before repair")
+            from vllm.v1.core.sage_pcp_transfer import remap_pcp_kv
+            ends = list(chunk_boundaries[1:]) + [num_tokens]
+            lengths = [end-start for start, end in zip(chunk_boundaries, ends)]
+            first, last = layer_range or (0, len(kvcaches))
             gc = self.blender.gpu_connector
-            saved_kvcaches = gc.kvcaches
-            saved_num_layers = getattr(gc, "num_layers", None)
-            layer_start = 0
-            layer_end = len(kvcaches)
-            if layer_range is not None:
-                layer_start, layer_end = layer_range
-            target_kvcaches = kvcaches[layer_start:layer_end]
-            if target_kvcaches:
-                gc.num_layers = len(target_kvcaches)
-                gc.rope_correction_inplace(
-                    slot_mapping=owned_slots,
-                    chunk_boundaries=chunk_boundaries,
-                    num_tokens=L_R,
-                    kvcaches=target_kvcaches,
-                    global_positions=owned_pos,
-                )
-            gc.kvcaches = saved_kvcaches
-            if saved_num_layers is not None:
-                gc.num_layers = saved_num_layers
+            gc._lazy_initialize_buffer(kvcaches)
+            if gc.use_mla:
+                raise ValueError("Native PCP handoff does not support MLA")
+            slots, positions = remap_pcp_kv(kvcaches[first:last],
+                rope_block_table, lengths, self._block_size, _pg,
+                interleave_size=self._native_cp_interleave_size,
+                two_major=gc.vllm_two_major)
+            # Native multimodal children used slices of canonical full-prompt
+            # M-RoPE positions already. Rotating them again would corrupt keys.
+            if not canonical_positions and slots.numel():
+                saved_caches, saved_layers = gc.kvcaches, gc.num_layers
+                try:
+                    gc.num_layers = last-first
+                    gc.rope_correction_inplace(slots, chunk_boundaries,
+                        slots.numel(), kvcaches=kvcaches[first:last],
+                        global_positions=positions)
+                finally:
+                    gc.kvcaches, gc.num_layers = saved_caches, saved_layers
             if layer_range is None:
                 self._sage_rope_adjusted_requests.add(req_id)
             return
+
+        if _pcp_ws > 1:
+            raise ValueError('PCP repair requires native handoff; legacy assembly was removed')
 
         virtual_sm = self._compute_virtual_slot_mapping(
             contiguous_slot_mapping=slot_mapping[:num_tokens],
@@ -1631,8 +1683,16 @@ class LMCacheConnectorV1Impl:
         state: Any,
         suffix_len: int = 0,
         chunk_boundaries: Optional[list[int]] = None,
+        repair_slice: Optional[tuple] = None,
     ) -> None:
         """Magnet pre-TTFT: ProphetKV Algorithm 1 (two-pass).
+
+        ``repair_slice`` (opt-in SAGE_REPAIR_CHUNK_TOKENS) is this step's
+        (anchor_start, anchor_end, final, scheduler_anchor_count). A slice
+        that starts at 0 and is final is exactly the unsliced repair. Other
+        slices select anchors once (first slice), then recompute one
+        ascending-position anchor range per step; the final slice adds the
+        query tail and completes the request.
 
         Pass 1 (Stage I — lightweight query-only scoring): runs ONLY the
         suffix/query tokens through all L layers via
@@ -1666,6 +1726,18 @@ class LMCacheConnectorV1Impl:
                 state.decode_step = 0
                 state.query_token_count = suffix_len
             self._sage_incremental_completed_requests.add(req_id)
+            return
+
+        _sliced = repair_slice is not None and not (
+            int(repair_slice[0]) == 0 and bool(repair_slice[2])
+        )
+        if _sliced and int(repair_slice[0]) > 0:
+            # Anchors were selected by this request's first slice.
+            self._run_magnet_repair_slice(
+                req_id, state, repair_slice, blend_tokens, sage_token_mask,
+                blend_slot_mapping, blend_block_table, kvcaches,
+                sage_zero_copy, suffix_len, threshold,
+            )
             return
 
         # ── Pass 1: lightweight query-only scoring (ProphetKV Stage I) ──
@@ -1914,6 +1986,14 @@ class LMCacheConnectorV1Impl:
         selected = torch.unique(selected, sorted=True)
 
         selected_count = int(selected.numel()) if selected is not None else 0
+        _emit_magnet_selection_event({
+            "event": "repair_workload_shape", "req_id": req_id,
+            "mode": _sel_mode, "prompt_tokens": N, "context_tokens": ctx_len,
+            "query_tokens": suffix_len, "candidate_tokens": _effective_len,
+            "selected_context_tokens": int(context_selected.numel()),
+            "selected_total_tokens": selected_count,
+            "partition_boundaries": [int(b) for b in (chunk_boundaries or [])],
+        })
         logger.info(
             "[SAGE_MAGNET_SELECT] request=%s mode=%s context=%d "
             "candidates=%d selected_context=%d suffix=%d selected_total=%d",
@@ -1925,6 +2005,21 @@ class LMCacheConnectorV1Impl:
             suffix_len,
             selected_count,
         )
+
+        if _sliced:
+            if state is None:
+                raise RuntimeError("Sliced Magnet repair requires request state")
+            state._sage_repair_context_selected = context_selected.to(
+                device=device, dtype=torch.long,
+            )
+            state._sage_repair_prompt_len = N
+            state._sage_repair_cursor = 0
+            self._run_magnet_repair_slice(
+                req_id, state, repair_slice, blend_tokens, sage_token_mask,
+                blend_slot_mapping, blend_block_table, kvcaches,
+                sage_zero_copy, suffix_len, threshold,
+            )
+            return
 
         # ── Pass 2: targeted recompute using pre-selected indices ──
         if selected is not None and selected.numel() > 0:
@@ -1949,6 +2044,122 @@ class LMCacheConnectorV1Impl:
             finally:
                 self.blender.metadata.magnet_preselected_indices = None
 
+        self._finish_magnet_pre_ttft(
+            req_id, state, selected, selected_count, N, ctx_len, suffix_len,
+            blend_slot_mapping, threshold,
+        )
+
+    def _run_magnet_repair_slice(
+        self,
+        req_id: str,
+        state: Any,
+        repair_slice: tuple,
+        blend_tokens: torch.Tensor,
+        sage_token_mask: torch.Tensor,
+        blend_slot_mapping: torch.Tensor,
+        blend_block_table: Optional[torch.Tensor],
+        kvcaches: list,
+        sage_zero_copy: bool,
+        suffix_len: int,
+        threshold: float,
+    ) -> None:
+        """Recompute one budgeted slice of the frozen Magnet anchor set.
+
+        Each slice writes its anchors' K/V back at every layer, so later
+        slices attend over KV already repaired by earlier slices. The query
+        tail is recomputed only in the final slice, over all repaired
+        anchors. Slices are cut at the first layer: every layer before the
+        check layer would otherwise be recomputed for the full context once
+        per slice instead of once per request.
+        """
+        start, end = int(repair_slice[0]), int(repair_slice[1])
+        final, scheduled = bool(repair_slice[2]), int(repair_slice[3])
+        N = int(blend_tokens.shape[0])
+        ctx_len = N - suffix_len
+        device = blend_tokens.device
+        context_selected = getattr(state, "_sage_repair_context_selected", None)
+        if (
+            context_selected is None
+            or getattr(state, "_sage_repair_prompt_len", None) != N
+            or getattr(state, "_sage_repair_cursor", None) != start
+            or not 0 <= start <= end <= max(scheduled, 0)
+        ):
+            raise RuntimeError(
+                f"Out-of-order Magnet repair slice {repair_slice} for {req_id}"
+            )
+        count = int(context_selected.numel())
+        if count == scheduled:
+            lo, hi = start, end
+        else:
+            # The scheduler predicted a different anchor count (e.g. a
+            # hybrid-window boundary union). Map its cursor proportionally;
+            # the final slice still covers every selected anchor, only the
+            # per-step budget is approximate.
+            lo = start * count // max(1, scheduled)
+            hi = end * count // max(1, scheduled)
+            logger.warning(
+                "[SAGE_REPAIR_SLICE] req=%s anchor count %d != scheduled %d",
+                req_id, count, scheduled,
+            )
+        if final:
+            hi = count
+        suffix_indices = torch.arange(
+            ctx_len, N, device=device, dtype=torch.long,
+        )
+        indices = context_selected[lo:hi]
+        if final:
+            indices = torch.cat([indices, suffix_indices])
+        logger.info(
+            "[SAGE_REPAIR_SLICE] req=%s anchors=[%d,%d) of %d final=%s "
+            "recompute=%d context=%d",
+            req_id, lo, hi, count, final, int(indices.numel()), ctx_len,
+        )
+        if indices.numel() > 0:
+            self.blender.metadata.magnet_preselected_indices = indices
+            self.blender.metadata.magnet_slice_first_layer = True
+            try:
+                self._assert_rope_adjusted(req_id, "magnet_repair_slice")
+                self.blender.blend_from_gpu(
+                    blend_tokens,
+                    sage_token_mask,
+                    step_recompute_ratio=None,
+                    capture_full_ranking=False,
+                    save_boundary=False,
+                    suffix_len=suffix_len,
+                    include_suffix=True,
+                    kvcaches=kvcaches,
+                    slot_mapping=blend_slot_mapping,
+                    block_table=blend_block_table,
+                    sage_zero_copy=sage_zero_copy,
+                )
+            finally:
+                self.blender.metadata.magnet_preselected_indices = None
+                self.blender.metadata.magnet_slice_first_layer = False
+        state._sage_repair_cursor = end
+        if not final:
+            return
+        selected = torch.unique(
+            torch.cat([context_selected, suffix_indices]), sorted=True,
+        )
+        state._sage_repair_context_selected = None
+        self._finish_magnet_pre_ttft(
+            req_id, state, selected, int(selected.numel()), N, ctx_len,
+            suffix_len, blend_slot_mapping, threshold,
+        )
+
+    def _finish_magnet_pre_ttft(
+        self,
+        req_id: str,
+        state: Any,
+        selected: Optional[torch.Tensor],
+        selected_count: int,
+        N: int,
+        ctx_len: int,
+        suffix_len: int,
+        blend_slot_mapping: torch.Tensor,
+        threshold: float,
+    ) -> None:
+        """Shared Magnet pre-TTFT completion: state, discovery, completion."""
         if state is not None:
             state.cumulative_ratio = float(selected_count) / max(1, N)
             state.pre_ttft_recomputed_tokens = selected_count
@@ -2834,340 +3045,6 @@ class LMCacheConnectorV1Impl:
                   flush=True)
         return slot_costs
 
-    def sage_process_layer(
-        self,
-        parent_id: str,
-        layer_idx: int,
-        kvcaches: list,
-        slot_mapping: torch.Tensor,
-        token_ids: torch.Tensor,
-        token_mask: Optional[torch.Tensor] = None,
-        tokenwise_pre_ttft_ratio: Optional[float] = None,
-    ) -> bool:
-        """Process a single layer for pipelined recompute.
-
-        Handles ALL layer types:
-        - L0 (pre-check): N tokens, forward pass, no scoring
-        - L1 (check layer): N tokens, diff-k scoring, reduce to M
-        - L2+ (recompute): M tokens, forward pass, KV update
-
-        Stateless w.r.t. the blender — uses per-request state only,
-        so calls can be interleaved across requests.
-
-        Returns True if processing ran, False if skipped.
-        """
-        state = self._get_or_create_sage_incremental_state(parent_id)
-        if state is None:
-            return False
-
-        lmc_model = self.blender.layerwise_model
-        vllm_model = lmc_model.vllm_model
-        layers = vllm_model.model.layers
-        if layer_idx >= len(layers):
-            return False
-        layer = layers[layer_idx]
-
-        # Determine check layers and recompute ratio from blender config.
-        # For tokenwise, use the pre-TTFT ratio at the check layer
-        # (matching SG's _run_tokenwise_pre_ttft which passes
-        # step_recompute_ratio=pre_ttft_ratio to blend_from_gpu).
-        check_layers = self.blender.common_metadata.check_layers
-        recomp_ratio = (
-            self.blender.common_metadata.recomp_ratios[0]
-            if self.blender.common_metadata.recomp_ratios
-            else 0.15
-        )
-        if tokenwise_pre_ttft_ratio is not None and tokenwise_pre_ttft_ratio > 0:
-            recomp_ratio = tokenwise_pre_ttft_ratio
-        is_check_layer = layer_idx in check_layers
-        is_pre_check = layer_idx < min(check_layers)
-
-        # Get or initialize hidden states.
-        hidden = state.layerwise_saved_hidden
-        residual = state.layerwise_saved_residual
-
-        if layer_idx == 0:
-            # First layer: embed tokens.
-            hidden = vllm_model.embed_input_ids(token_ids.cuda())
-            residual = None
-            # Positions for all N tokens.
-            positions = torch.arange(
-                token_ids.shape[0], device=hidden.device, dtype=torch.long,
-            )
-            state._pipelined_positions = positions
-        elif hidden is None or residual is None:
-            logger.warning(
-                "[SAGE_PIPELINED] parent=%s L%d SKIP: hidden=%s residual=%s",
-                parent_id, layer_idx,
-                "None" if hidden is None else f"shape={list(hidden.shape)}",
-                "None" if residual is None else f"shape={list(residual.shape)}",
-            )
-            return False
-        else:
-            positions = state._pipelined_positions
-
-        # After check layer, only process M selected tokens.
-        selected = state.layerwise_selected_indices
-        if selected is not None and not is_pre_check and not is_check_layer:
-            positions = selected.to(device=hidden.device, dtype=torch.long)
-
-        num_kv_heads = lmc_model.vllm_attn_layers[layer_idx].num_kv_heads
-        num_heads = lmc_model.vllm_attn_layers[layer_idx].num_heads
-        head_size = lmc_model.vllm_attn_layers[layer_idx].head_size
-        N = int(positions.shape[0])
-
-        # Slot mapping for active tokens.
-        active_slots = slot_mapping[positions]
-
-        with torch.no_grad():
-            # === LayerNorm ===
-            if residual is None:
-                residual = hidden
-                hidden = layer.input_layernorm(hidden)
-            else:
-                hidden, residual = layer.input_layernorm(hidden, residual)
-
-            # === QKV projection ===
-            qkv, _ = layer.self_attn.qkv_proj(hidden)
-            q, k, v = qkv.split(
-                [
-                    layer.self_attn.q_size,
-                    layer.self_attn.kv_size,
-                    layer.self_attn.kv_size,
-                ],
-                dim=-1,
-            )
-            q, k, v = lmc_model._process_qkv(q, k, v, layer)
-
-            # === RoPE ===
-            q, k = layer.self_attn.rotary_emb(positions, q, k)
-
-            # === Diff-k scoring at check layer ===
-            if is_check_layer:
-                # Read old K from paged cache for comparison.
-                kv_cache = kvcaches[layer_idx]
-                _is_flash_ck = kv_cache.dim() >= 3 and kv_cache.shape[0] == 2
-                if _is_flash_ck:
-                    block_size = kv_cache.shape[2]
-                    blk_idx = active_slots // block_size
-                    blk_off = active_slots % block_size
-                    old_k = kv_cache[0, blk_idx, blk_off].view(N, -1)
-                elif kv_cache.dim() >= 4 and kv_cache.shape[1] == 2:
-                    block_size = kv_cache.shape[2]
-                    blk_idx = active_slots // block_size
-                    blk_off = active_slots % block_size
-                    old_k = kv_cache[blk_idx, 0, blk_off].view(N, -1)
-                else:
-                    block_size = kv_cache.shape[1]
-                    blk_idx = active_slots // block_size
-                    blk_off = active_slots % block_size
-                    old_k = kv_cache[blk_idx, blk_off, :num_kv_heads * head_size]
-
-                k_flat = k.view(N, -1)
-
-                # Compute suffix exclusion first (needed by debug hash).
-                _cached = self._sage_cached_prompt_inputs.get(parent_id, {})
-                suffix_len = min(
-                    int(_cached.get("query_token_count", 0) or 0),
-                    N,
-                )
-                non_suffix_len = N - suffix_len
-
-                _kf = k_flat[:non_suffix_len].float()
-                _ok = old_k[:non_suffix_len].float()
-                diff_k = torch.sum((_kf - _ok) ** 2, dim=[1])
-                # Build candidate mask excluding first chunk (causal LM
-                # optimization: first chunk has no left context, so its
-                # prefill KV is already correct). Uses masking to match
-                # SG's blend_from_gpu candidate_indices path exactly.
-                chunk_bounds = self._sage_cached_prompt_inputs.get(
-                    parent_id, {},
-                ).get("chunk_boundaries")
-                candidate_mask = torch.ones(
-                    non_suffix_len, dtype=torch.bool, device=diff_k.device,
-                )
-                if chunk_bounds and len(chunk_bounds) > 1 and chunk_bounds[0] == 0:
-                    first_chunk_end = min(chunk_bounds[1], non_suffix_len)
-                    candidate_mask[:first_chunk_end] = False
-                ns_candidates = torch.nonzero(
-                    candidate_mask, as_tuple=False,
-                ).flatten()
-
-                # Select top-M from candidates only (matching blend path).
-                topk_num = max(1, int(non_suffix_len * recomp_ratio))
-                effective_len = int(ns_candidates.numel())
-                topk_num = min(topk_num, effective_len)
-                if ns_candidates.numel() > 0:
-                    top_local = torch.topk(
-                        diff_k[ns_candidates], k=topk_num,
-                    ).indices
-                    top_indices = ns_candidates[top_local]
-                else:
-                    top_indices = torch.topk(diff_k, k=topk_num).indices
-
-                # Store full ranking for layerwise strategy (non-suffix only).
-                if ns_candidates.numel() > 0:
-                    score_view = diff_k[ns_candidates]
-                    ranked_local = torch.argsort(score_view, descending=True)
-                    full_ranking = ns_candidates[ranked_local]
-                else:
-                    full_ranking = torch.argsort(
-                        diff_k[:non_suffix_len], descending=True,
-                    )
-                state.layerwise_full_importance_ranking = full_ranking
-
-                # Append suffix when all layers are processed
-                # pre-TTFT (ptt=1.0 or sync cacheblend). For incremental
-                # (ptt<1.0), suffix is deferred to the final step.
-                _strategy_env = os.environ.get(
-                    "LMCACHE_BLEND_INCREMENTAL_STRATEGY", "layer_wise"
-                )
-                _all_layers_mg = (
-                    self._layerwise_pre_ttft_ratio >= 1.0
-                    or _strategy_env == "none"
-                )
-                if suffix_len > 0 and _all_layers_mg:
-                    suffix_indices = torch.arange(
-                        non_suffix_len, non_suffix_len + suffix_len,
-                        device=top_indices.device,
-                    )
-                    top_indices = torch.cat([top_indices, suffix_indices])
-                top_indices, _ = torch.sort(top_indices)
-
-                # Reduce to M tokens.
-                q = q[top_indices]
-                k = k[top_indices]
-                v = v[top_indices]
-                residual = residual[top_indices]
-                positions = positions[top_indices]
-                active_slots = slot_mapping[positions]
-                N = int(top_indices.shape[0])
-
-                state.layerwise_selected_indices = top_indices
-                state._pipelined_positions = positions
-                state.layerwise_diff_k_mean = float(diff_k.mean().item())
-                state.query_token_count = suffix_len
-                # Mark scoring as done so blend_from_gpu skips it
-                # when the parent enters the scheduler.
-                # Use class-level dict so SCHEDULER adapter can see it
-                # (MG has separate WORKER and SCHEDULER adapter instances).
-                state.early_blend_done = True
-                LMCacheConnectorV1Impl._shared_early_blend_done[parent_id] = True
-
-            # === Write new K,V to paged cache ===
-            # Pre-check layers (L0): skip write — blend_from_gpu writes
-            # original data back (no-op). Check layer (L1): skip write —
-            # the incremental decode path handles it. Recompute layers
-            # (L2+): write all M positions directly.
-            kv_cache = kvcaches[layer_idx]
-            k_for_cache = k.view(-1, num_kv_heads, head_size)
-            v_for_cache = v.view(-1, num_kv_heads, head_size)
-            _is_flash = kv_cache.dim() >= 3 and kv_cache.shape[0] == 2
-            if is_pre_check:
-                pass  # Don't write L0 — matches blend_from_gpu (no-op write)
-            elif _is_flash:
-                # Flash: [2, blocks, block_size, H, D]
-                block_size = kv_cache.shape[2]
-                blk_idx = active_slots // block_size
-                blk_off = active_slots % block_size
-                kv_cache[0, blk_idx, blk_off] = k_for_cache
-                kv_cache[1, blk_idx, blk_off] = v_for_cache
-            elif kv_cache.dim() >= 4 and kv_cache.shape[1] == 2:
-                # Triton: [blocks, 2, block_size, H, D]
-                block_size = kv_cache.shape[2]
-                blk_idx = active_slots // block_size
-                blk_off = active_slots % block_size
-                kv_cache[blk_idx, 0, blk_off] = k_for_cache
-                kv_cache[blk_idx, 1, blk_off] = v_for_cache
-            else:
-                # FlashInfer: [blocks, block_size, H, D]
-                block_size = kv_cache.shape[1]
-                blk_idx = active_slots // block_size
-                blk_off = active_slots % block_size
-                kv_cache[blk_idx, blk_off] = torch.cat(
-                    [k_for_cache, v_for_cache], dim=-1,
-                )
-
-            # === Attention ===
-            # Pre-check layers (L0): use fresh K,V (N×N self-attention).
-            # Check/recompute layers (L1+): M queries × N keys from paged
-            # cache, matching blend_from_gpu's M×N attention.
-            if is_pre_check:
-                # N×N with fresh K,V — same as compute_layer
-                q_attn = q.view(-1, num_heads, head_size)
-                k_attn = k.view(-1, num_kv_heads, head_size)
-                v_attn = v.view(-1, num_kv_heads, head_size)
-                attn_metadata = lmc_model.lmc_attn_layers[layer_idx].init_attn_metadata(
-                    input_ids=positions,
-                )
-                attn_output = torch.empty(
-                    N, num_heads, head_size, dtype=q.dtype, device=q.device,
-                )
-                attn_output = lmc_model.lmc_attn_layers[layer_idx].forward_contiguous(
-                    q_attn, k_attn, v_attn, attn_output, attn_metadata,
-                )
-            else:
-                # M×N: read full context K,V from paged cache
-                _total_N = int(token_ids.shape[0])
-                _all_slots = slot_mapping[:_total_N]
-                kv_cache_attn = kvcaches[layer_idx]
-                _is_flash_a = kv_cache_attn.dim() >= 3 and kv_cache_attn.shape[0] == 2
-                if _is_flash_a:
-                    _bs = kv_cache_attn.shape[2]
-                    _bi = _all_slots // _bs
-                    _bo = _all_slots % _bs
-                    full_k = kv_cache_attn[0, _bi, _bo].view(_total_N, num_kv_heads, head_size)
-                    full_v = kv_cache_attn[1, _bi, _bo].view(_total_N, num_kv_heads, head_size)
-                elif kv_cache_attn.dim() >= 4 and kv_cache_attn.shape[1] == 2:
-                    _bs = kv_cache_attn.shape[2]
-                    _bi = _all_slots // _bs
-                    _bo = _all_slots % _bs
-                    full_k = kv_cache_attn[_bi, 0, _bo].view(_total_N, num_kv_heads, head_size)
-                    full_v = kv_cache_attn[_bi, 1, _bo].view(_total_N, num_kv_heads, head_size)
-                else:
-                    _bs = kv_cache_attn.shape[1]
-                    _bi = _all_slots // _bs
-                    _bo = _all_slots % _bs
-                    _kv = kv_cache_attn[_bi, _bo]
-                    full_k = _kv[..., :num_kv_heads * head_size].view(_total_N, num_kv_heads, head_size)
-                    full_v = _kv[..., num_kv_heads * head_size:].view(_total_N, num_kv_heads, head_size)
-
-                q = q.view(-1, num_heads, head_size)
-                attn_metadata = lmc_model.lmc_attn_layers[layer_idx].init_attn_metadata(
-                    input_ids=torch.arange(_total_N, device=q.device),
-                    num_queries=N,
-                )
-                attn_output = torch.empty(
-                    N, num_heads, head_size, dtype=q.dtype, device=q.device,
-                )
-                attn_output = lmc_model.lmc_attn_layers[layer_idx].forward_contiguous(
-                    q, full_k, full_v, attn_output, attn_metadata,
-                )
-
-            # === O projection + FFN ===
-            attn_output = attn_output.view(-1, num_heads * head_size)
-            hidden, _ = layer.self_attn.o_proj(attn_output)
-            if hasattr(layer, "pre_feedforward_layernorm"):
-                # Gemma 3: 4-norm structure
-                hidden = layer.post_attention_layernorm(hidden)
-                hidden, residual = layer.pre_feedforward_layernorm(
-                    hidden, residual,
-                )
-                hidden = layer.mlp(hidden)
-                hidden = layer.post_feedforward_layernorm(hidden)
-            else:
-                # Llama/Qwen: 2-norm structure
-                hidden, residual = layer.post_attention_layernorm(
-                    hidden, residual,
-                )
-                hidden = layer.mlp(hidden)
-
-        # Save state for next layer.
-        state.layerwise_saved_hidden = hidden.detach()
-        state.layerwise_saved_residual = residual.detach()
-        state.layerwise_current_layer = layer_idx + 1
-
-        return True
 
     def _get_or_create_cached_prompt_inputs(
         self,
@@ -3293,7 +3170,7 @@ class LMCacheConnectorV1Impl:
         # start_load_kv on the first forward). The SAGE pre-warm lives
         # in that method instead.
 
-    @_lmcache_nvtx_annotate
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Start loading the KV cache from the connector buffer to vLLM's
         paged KV buffer.
@@ -3478,6 +3355,15 @@ class LMCacheConnectorV1Impl:
                             request.req_id,
                             request.sage_blocks_transferred,
                         )
+                        if request.sage_repair_slice is not None and (
+                            self._sage_method != SageMethod.MAGNET
+                            or request.req_id
+                            in self._sage_incremental_completed_requests
+                        ):
+                            raise RuntimeError(
+                                "SAGE_REPAIR_CHUNK_TOKENS requires plain Magnet "
+                                f"repair and an unfinished repair ({request.req_id})"
+                            )
                         state: Optional[IncrementalBlendState] = None
                         step_recompute_ratio: Optional[float] = None
                         precomputed_imp_indices: Optional[torch.Tensor] = None
@@ -3546,18 +3432,7 @@ class LMCacheConnectorV1Impl:
                                         _partial_done - 1, _partial_done,
                                         len(kvcaches) - 1,
                                     )
-                            # PCP probe: optionally skip the RoPE prepass +
-                            # virtual->contiguous remap. Under PCP the prepass
-                            # is not yet interleave-aware; this gate lets us
-                            # isolate whether the gathered KV is already at the
-                            # contiguous slots (only RoPE missing) vs. at the
-                            # virtual slots (needs source remap).
-                            _pcp_skip_prepass = (
-                                os.environ.get(
-                                    "SAGE_PCP_SKIP_ROPE_PREPASS", "0"
-                                ) == "1"
-                            )
-                            if not _already_adj and not _pcp_skip_prepass:
+                            if not _already_adj:
                                 self._run_rope_prepass_and_remap(
                                     request.req_id,
                                     chunk_boundaries=_chunk_bounds,
@@ -3566,6 +3441,8 @@ class LMCacheConnectorV1Impl:
                                     rope_block_table=_rope_block_table,
                                     kvcaches=kvcaches,
                                     layer_range=_layer_range,
+                                    native_handoff=request.sage_native_handoff,
+                                    canonical_positions=request.sage_mrope_positions is not None,
                                 )
                                 # If we did a partial pass (remaining layers
                                 # after early-blend), mark as fully adjusted.
@@ -3605,48 +3482,6 @@ class LMCacheConnectorV1Impl:
                                 should_blend_this_step,
                             )
 
-                            # ── Tokenwise MG: wire ranking from sage_process_layer ──
-                            # sage_process_layer (MG drain) may have scored + recomputed
-                            # all layers. Detect this via early_blend_done and set up
-                            # the frozen ranking for decode-step scheduling. This check
-                            # runs regardless of is_pre_ttft_step because in MG the
-                            # suffix prefill may have already incremented num_output_tokens.
-                            _eb_tw_early = (
-                                self._sage_method == SageMethod.CACHEBLEND_TOKENWISE
-                                and getattr(state, "early_blend_done", False)
-                                and getattr(state, "frozen_importance_ranking", None) is None
-                                and should_blend_this_step
-                            )
-                            if _eb_tw_early:
-                                _full_rank = getattr(state, "layerwise_full_importance_ranking", None)
-                                if _full_rank is not None and _full_rank.numel() > 0:
-                                    _tw_ptt = self._tokenwise_pre_ttft_ratio
-                                    N_tw = int(lmcache_cached_tokens)
-                                    _pre_ttft_count = max(1, int(N_tw * _tw_ptt))
-                                    _remaining = _full_rank[_pre_ttft_count:]
-                                    if _remaining.numel() > 0:
-                                        state.frozen_importance_ranking = _remaining
-                                        state.frozen_ratio_cursor = 0.0
-                                        state.cumulative_ratio = float(_tw_ptt)
-                                        state.pre_ttft_recomputed_tokens = _pre_ttft_count
-                                        state.decode_step = max(state.decode_step, 1)
-                                        state._tw_cursor = 0
-                                        state._tw_tokens_emitted = 0
-                                        state._tw_prev_ratio = float(_tw_ptt)
-                                    else:
-                                        self._mark_sage_recompute_completed(
-                                            request.req_id, state, _tw_ptt,
-                                        )
-                                        should_blend_this_step = False
-                                    logger.info(
-                                        "[SAGE_PATH] request=%s → tokenwise_early_blend "
-                                        "ranking=%d remaining=%d ptt=%.2f",
-                                        request.req_id,
-                                        int(_full_rank.numel()),
-                                        int(_remaining.numel()) if _remaining.numel() > 0 else 0,
-                                        _tw_ptt,
-                                    )
-                                    # Hash pre-TTFT state for tokenwise (MG)
                             # ── Layer-wise incremental scheduling ──
                             # Deferred diff-k: run scoring in decode step 1 instead of pre-TTFT.
                             if not should_blend_this_step:
@@ -4434,7 +4269,7 @@ class LMCacheConnectorV1Impl:
                                         sage_token_mask[:first_chunk_end] = False
 
                             blend_tokens = torch.tensor(
-                                tokens[:lmcache_cached_tokens],
+                                self._repair_token_ids(request, lmcache_cached_tokens),
                                 dtype=torch.long,
                                 device=self.device,
                             )
@@ -4530,35 +4365,7 @@ class LMCacheConnectorV1Impl:
                                         ) + 1
                                     self._sage_pending_blend_launch_t0[request.req_id] = time.perf_counter()
                             if request.req_id not in self._fused_inject_pending:
-                                # If sage_process_layer already scored (MG path),
-                                # skip pre-TTFT entirely — scoring + indices are
-                                # already on state, and the layerwise strategy will
-                                # pick up from layerwise_current_layer.
-                                logger.info(
-                                    "[SAGE_PRE_TTFT_STATE] req=%s early_blend=%s "
-                                    "selected=%s current_layer=%d state_id=%d",
-                                    request.req_id,
-                                    getattr(state, "early_blend_done", "MISSING"),
-                                    state.layerwise_selected_indices is not None
-                                    if state is not None else "no_state",
-                                    getattr(state, "layerwise_current_layer", -1),
-                                    id(state),
-                                )
-                                _eb_lw = (
-                                    getattr(state, "early_blend_done", False)
-                                    or LMCacheConnectorV1Impl._shared_early_blend_done.get(
-                                        request.req_id, False
-                                    )
-                                )
-                                if _eb_lw:
-                                    logger.info(
-                                        "[SAGE_PATH] request=%s → EXEC:layerwise_pre_ttft_skipped "
-                                        "(early, selected=%s current_layer=%d)",
-                                        request.req_id,
-                                        getattr(state, "layerwise_selected_indices", None) is not None,
-                                        getattr(state, "layerwise_current_layer", 0),
-                                    )
-                                elif (
+                                if (
                                     self._sage_method == SageMethod.CACHEBLEND_LAYERWISE
                                     and state.layerwise_selected_indices is None
                                 ):
@@ -4583,15 +4390,6 @@ class LMCacheConnectorV1Impl:
                                         )
                                     else:
                                         # SG path: run layerwise pre-TTFT blend.
-                                        # MG path should never reach here — caught
-                                        # by _shared_early_blend_done check above.
-                                        assert not LMCacheConnectorV1Impl._shared_early_blend_done.get(
-                                            request.req_id, False
-                                        ), (
-                                            f"Double processing: sage_process_layer already "
-                                            f"blended {request.req_id} but layerwise "
-                                            f"pre-TTFT is about to run again"
-                                        )
                                         logger.info(
                                             "[SAGE_PATH] request=%s → EXEC:layerwise_pre_ttft_immediate",
                                             request.req_id,
@@ -4651,14 +4449,6 @@ class LMCacheConnectorV1Impl:
                                     and is_pre_ttft_step
                                 ):
                                         # SG path: run tokenwise pre-TTFT.
-                                        # MG path should never reach here.
-                                        assert not LMCacheConnectorV1Impl._shared_early_blend_done.get(
-                                            request.req_id, False
-                                        ), (
-                                            f"Double processing: sage_process_layer already "
-                                            f"blended {request.req_id} but tokenwise "
-                                            f"pre-TTFT is about to run again"
-                                        )
                                         logger.info(
                                             "[SAGE_PATH] request=%s → EXEC:tokenwise_pre_ttft_scoring",
                                             request.req_id,
@@ -4702,18 +4492,22 @@ class LMCacheConnectorV1Impl:
                                                 request, blend_tokens,
                                             )
                                         try:
-                                            self._run_magnet_pre_ttft(
-                                                req_id=request.req_id,
-                                                blend_tokens=blend_tokens,
-                                                sage_token_mask=sage_token_mask,
-                                                blend_slot_mapping=blend_slot_mapping,
-                                                blend_block_table=blend_block_table,
-                                                kvcaches=kvcaches,
-                                                sage_zero_copy=request.sage_blocks_transferred,
-                                                state=state,
-                                                suffix_len=request.query_token_count,
-                                                chunk_boundaries=_chunk_bounds,
-                                            )
+                                            # Opt-in synchronized profiling boundary only.
+                                            from vllm.v1.worker.sage_batch_timing import repair_scope
+                                            with repair_scope(request.req_id):
+                                                self._run_magnet_pre_ttft(
+                                                    req_id=request.req_id,
+                                                    blend_tokens=blend_tokens,
+                                                    sage_token_mask=sage_token_mask,
+                                                    blend_slot_mapping=blend_slot_mapping,
+                                                    blend_block_table=blend_block_table,
+                                                    kvcaches=kvcaches,
+                                                    sage_zero_copy=request.sage_blocks_transferred,
+                                                    state=state,
+                                                    suffix_len=request.query_token_count,
+                                                    chunk_boundaries=_chunk_bounds,
+                                                    repair_slice=request.sage_repair_slice,
+                                                )
                                         finally:
                                             if _mm_set:
                                                 self._unstash_mm_for_blender()
@@ -4756,15 +4550,7 @@ class LMCacheConnectorV1Impl:
                                         )
                                 else:
                                     # SG path: blend_from_gpu handles sync cacheblend.
-                                    # MG path should never reach here — early_blend_done
                                     # at the layerwise pre-TTFT check (above) skips this.
-                                    assert not LMCacheConnectorV1Impl._shared_early_blend_done.get(
-                                        request.req_id, False
-                                    ), (
-                                        f"Double processing: sage_process_layer already "
-                                        f"blended {request.req_id} but blend_from_gpu "
-                                        f"is about to run again"
-                                    )
                                     logger.info(
                                         "[SAGE_PATH] request=%s → EXEC:sync_cacheblend",
                                         request.req_id,
@@ -6325,6 +6111,12 @@ class LMCacheConnectorV1Impl:
                 if request.disagg_spec:
                     request.disagg_spec.num_transferred_tokens = len(token_ids)
 
+    @staticmethod
+    def _release_mm_request(req_id):
+        LMCacheConnectorV1Impl._shared_mm_features_by_parent.pop(req_id, None)
+        LMCacheConnectorV1Impl._shared_mm_prompt_tokens.pop(req_id, None)
+        getattr(LMCacheConnectorV1Impl, '_shared_mrope_positions', {}).pop(req_id, None)
+
     @_lmcache_nvtx_annotate
     def get_finished(
         self, finished_req_ids: set[str]
@@ -6333,6 +6125,7 @@ class LMCacheConnectorV1Impl:
         reset_only = set(getattr(metadata, 'metadata_reset_req_ids', ()))
         for req_id in finished_req_ids - reset_only:
             self._cleanup_sage_incremental_state(req_id)
+            LMCacheConnectorV1Impl._release_mm_request(req_id)
         return None, None
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -6508,6 +6301,7 @@ class LMCacheConnectorV1Impl:
             LMCacheConnectorV1Impl._shared_mm_features_by_parent[
                 request.request_id
             ] = list(mm_feats)
+            LMCacheConnectorV1Impl._shared_mm_prompt_tokens[request.request_id] = list(request.prompt_token_ids)
             logger.info(
                 "[SAGE_MM_BLENDER] recorded mm_features for %s "
                 "(count=%d)",
@@ -6709,6 +6503,10 @@ class LMCacheConnectorV1Impl:
             )
             if req_meta is not None:
                 if sage_blocks_transferred:
+                    req_meta.mm_features = list(request.mm_features)
+                    req_meta.original_prompt_token_ids = list(request.prompt_token_ids)
+                    req_meta.sage_mrope_positions = getattr(request, 'sage_mrope_positions', None)
+                    req_meta.sage_native_handoff = request.sage_native_handoff
                     req_meta.sage_blocks_transferred = True
                     # Also copy chunk boundaries and compacted tokens for GPU-direct blending
                     req_meta.sage_chunk_boundaries = getattr(
@@ -6720,6 +6518,12 @@ class LMCacheConnectorV1Impl:
                     req_meta.sage_repair_ranges = getattr(
                         request, "sage_repair_ranges", None
                     )
+                    _repair_step = getattr(
+                        self._unfinished_requests.get(request.req_id),
+                        "_sage_repair_step", None,
+                    )
+                    if _repair_step is not None:
+                        req_meta.sage_repair_slice = tuple(_repair_step[:4])
                     logger.info(
                         f"[SAGE_ZERO_COPY] Request {request.req_id} marked for GPU-direct blending, "
                         f"chunk_boundaries={req_meta.sage_chunk_boundaries}"
@@ -6747,6 +6551,7 @@ class LMCacheConnectorV1Impl:
                     load_spec is None
                     and vllm_request is not None
                     and getattr(vllm_request, "sage_blocks_transferred", False)
+                    and not self._sched_side_magnet_decode_done(req.req_id, vllm_request)
                     and self._should_schedule_incremental_blend(
                         req.req_id,
                         create_if_missing=False,
@@ -6754,7 +6559,11 @@ class LMCacheConnectorV1Impl:
                 ):
                     prompt_len = len(vllm_request.prompt_token_ids)
                     load_spec = LoadSpec(
-                        vllm_cached_tokens=prompt_len,
+                        # Native completion turns may suspend without freeing KV.
+                        # Preserve decode progress as well as the transferred prompt.
+                        vllm_cached_tokens=max(
+                            prompt_len, vllm_request.num_computed_tokens
+                        ),
                         lmcache_cached_tokens=prompt_len,
                         can_load=True,
                     )
@@ -6796,6 +6605,8 @@ class LMCacheConnectorV1Impl:
                         vllm_request is not None
                         and getattr(vllm_request, "sage_blocks_transferred", False)
                     ):
+                        req_meta.sage_native_handoff = bool(getattr(vllm_request, "_sage_native_session", None))
+                        req_meta.sage_mrope_positions = getattr(vllm_request, "sage_mrope_positions", None)
                         req_meta.sage_blocks_transferred = True
                         req_meta.sage_chunk_boundaries = getattr(
                             vllm_request, "sage_chunk_boundaries", None
@@ -6834,6 +6645,7 @@ class LMCacheConnectorV1Impl:
             if (
                 load_spec is None
                 and getattr(request, "sage_blocks_transferred", False)
+                and not self._sched_side_magnet_decode_done(req_id, request)
                 and self._should_schedule_incremental_blend(
                     req_id,
                     create_if_missing=False,
@@ -6841,7 +6653,11 @@ class LMCacheConnectorV1Impl:
             ):
                 prompt_len = len(request.prompt_token_ids)
                 load_spec = LoadSpec(
-                    vllm_cached_tokens=prompt_len,
+                    # PREEMPTED also represents native suspension with KV retained.
+                    # Prompt repair extent and resident decode progress can differ;
+                    # the tracker must restore all already-computed output tokens.
+                    # Real KV loss clears sage_blocks_transferred before recovery.
+                    vllm_cached_tokens=max(prompt_len, request.num_computed_tokens),
                     lmcache_cached_tokens=prompt_len,
                     can_load=True,
                 )
@@ -6894,6 +6710,12 @@ class LMCacheConnectorV1Impl:
             # token_ids correctly for chunk key computation
             all_token_ids = list(request.all_token_ids) if preempted else None
 
+            # A budgeted repair step re-feeds a prompt token the tracker
+            # already holds; do not append it again.
+            _repair_step = getattr(request, "_sage_repair_step", None)
+            if _repair_step is not None:
+                new_token_ids = []
+
             request_tracker.update(
                 new_token_ids,
                 new_block_ids,
@@ -6918,6 +6740,8 @@ class LMCacheConnectorV1Impl:
             )
             if req_meta is not None:
                 if getattr(request, "sage_blocks_transferred", False):
+                    req_meta.sage_mrope_positions = getattr(request, "sage_mrope_positions", None)
+                    req_meta.sage_native_handoff = bool(getattr(request, "_sage_native_session", None))
                     req_meta.sage_blocks_transferred = True
                     req_meta.sage_chunk_boundaries = getattr(
                         request, "sage_chunk_boundaries", None
@@ -6925,6 +6749,16 @@ class LMCacheConnectorV1Impl:
                     req_meta.sage_repair_ranges = getattr(
                         request, "sage_repair_ranges", None
                     )
+                    if _repair_step is not None:
+                        # Later repair slices need the first step's inputs.
+                        req_meta.sage_repair_slice = tuple(_repair_step[:4])
+                        req_meta.query_token_count = getattr(
+                            request, "query_token_count", 0
+                        )
+                        req_meta.mm_features = list(request.mm_features)
+                        req_meta.original_prompt_token_ids = list(
+                            request.prompt_token_ids
+                        )
                 meta.add_request(req_meta)
 
         return meta
@@ -6935,6 +6769,7 @@ class LMCacheConnectorV1Impl:
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
+        LMCacheConnectorV1Impl._release_mm_request(request.request_id)
         # Cleanup if request was aborted
         if request.status == RequestStatus.FINISHED_ABORTED and self.async_loading:
             # Cancel any ongoing async lookup and prefetch tasks on workers
